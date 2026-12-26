@@ -1,0 +1,133 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "model-probe",
+  "displayName": "Model Probe",
+  "version": "0.1.0",
+  "description": "Local AI model fingerprint probing for Agents & Providers.",
+  "locales": {
+    "zh-CN": {
+      "displayName": "指纹探测",
+      "description": "本地模型行为指纹探测，支持 0 会话 Agent、远程电脑与 Provider。"
+    }
+  },
+  "extensions": {
+    "sh.kettu": {
+      "format": 1,
+      "kettu": ">=0.1.98",
+      "api": 1,
+      "title": {
+        "en": "Model Probe",
+        "zh-CN": "指纹"
+      },
+      "description": {
+        "en": "Local AI model fingerprint probing for Agents & Providers.",
+        "zh-CN": "本地模型行为指纹探测与跨时间对比。"
+      },
+      "script": "./sh.kettu/main.js",
+      "permissions": [
+        "network:aimodeltester.com",
+        "providers.read",
+        "workspace.read",
+        "sessions.summary",
+        "models.ask",
+        "process.run",
+        "sessions.start",
+        "sessions.content",
+        "sessions.control"
+      ],
+      "events": [
+        "session.turnEnded",
+        "session.output",
+        "session.needsUser"
+      ],
+      "views": [
+        {
+          "id": "probe",
+          "kind": "custom",
+          "title": {
+            "en": "Model Probe",
+            "zh-CN": "模型指纹探测"
+          },
+          "icon": "sparkles",
+          "pane": true,
+          "entry": "./sh.kettu/ui/index.html",
+          "fallback": "probe-fallback"
+        },
+        {
+          "id": "probe-fallback",
+          "kind": "page",
+          "title": {
+            "en": "Model Probe",
+            "zh-CN": "模型指纹探测"
+          },
+          "icon": "sparkles"
+        }
+      ],
+      "slots": [
+        {
+          "slot": "sidebar.page",
+          "id": "model-probe-page",
+          "title": {
+            "en": "Model Probe",
+            "zh-CN": "模型指纹探测"
+          },
+          "icon": "sparkles",
+          "view": "probe"
+        },
+        {
+          "slot": "menu.item",
+          "id": "probe-session-model",
+          "title": {
+            "en": "Probe this model",
+            "zh-CN": "探测此模型"
+          },
+          "icon": "sparkles",
+          "when": {
+            "in": ["session"]
+          }
+        },
+        {
+          "slot": "statusbar.item",
+          "id": "model-probe-trigger",
+          "title": {
+            "en": "Probe Action",
+            "zh-CN": "探测按钮"
+          },
+          "icon": "play"
+        },
+        {
+          "slot": "statusbar.item",
+          "id": "model-probe-status",
+          "title": {
+            "en": "Fingerprint Status",
+            "zh-CN": "指纹状态"
+          },
+          "icon": "sparkles"
+        },
+        {
+          "slot": "board.status",
+          "id": "model-probe-board",
+          "title": {
+            "en": "Model Fingerprint",
+            "zh-CN": "模型指纹"
+          },
+          "icon": "sparkles"
+        }
+      ],
+      "actions": [
+        {
+          "id": "open-probe",
+          "title": {
+            "en": "Open Model Probe",
+            "zh-CN": "打开模型指纹探测"
+          },
+          "description": {
+            "en": "Open the behavioral model fingerprint prober",
+            "zh-CN": "打开模型行为指纹探测面板"
+          },
+          "icon": "sparkles"
+        }
+      ]
+    }
+  }
+}

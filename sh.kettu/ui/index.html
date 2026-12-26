@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Model Probe</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div id="app" class="app">
+      <div id="lib-progress" class="progress-banner" hidden>
+        <div class="progress-banner-row">
+          <span id="lib-progress-text"></span>
+          <span id="lib-progress-pct" class="mono"></span>
+        </div>
+        <div class="bar-track"><div id="lib-progress-fill" class="bar-fill bar-fill-shimmer"></div></div>
+      </div>
+
+      <div id="alert-banner" class="alert-banner" role="alert" hidden></div>
+
+      <!-- Unified Command Ribbon (Property-Sheet Style; no redundant page title above Kettu chrome) -->
+      <section class="surface control-deck">
+        <div class="deck-bar">
+          <div class="tab-strip" role="tablist" aria-label="Channel mode">
+            <button id="tab-agent" type="button" role="tab" aria-selected="true" class="tab-btn active"></button>
+            <button id="tab-provider" type="button" role="tab" aria-selected="false" class="tab-btn"></button>
+          </div>
+          <div class="deck-bar-right">
+            <button id="lib-badge" type="button" class="lib-trigger"></button>
+            <div class="exec-toggle" role="group" aria-label="Execution mode">
+              <button id="exec-parallel" type="button" aria-pressed="true" class="exec-btn active"></button>
+              <button id="exec-serial" type="button" aria-pressed="false" class="exec-btn"></button>
+            </div>
+            <button id="btn-refresh-targets" type="button" class="ghost-icon" aria-label="Refresh targets">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7" />
+                <path d="M13.5 2.8v2.5H11" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <form id="probe-form" class="probe-form">
+          <div id="provider-fields" class="prop-sheet" hidden>
+            <div class="prop-cell">
+              <span id="lbl-provider" class="prop-label"></span>
+              <div id="combo-provider" class="combo"></div>
+            </div>
+            <div class="prop-cell">
+              <span id="lbl-provider-model" class="prop-label"></span>
+              <div id="combo-provider-model" class="combo"></div>
+            </div>
+            <label id="custom-provider-model-wrap" class="prop-cell prop-cell-span" hidden>
+              <span id="lbl-custom-model" class="prop-label"></span>
+              <input id="input-provider-model" class="prop-input" type="text" autocomplete="off" />
+            </label>
+          </div>
+
+          <div id="agent-fields" class="prop-sheet">
+            <div id="host-field-wrap" class="prop-cell">
+              <span id="lbl-host" class="prop-label"></span>
+              <div id="combo-host" class="combo"></div>
+            </div>
+            <div class="prop-cell">
+              <span id="lbl-agent" class="prop-label"></span>
+              <div id="combo-agent" class="combo"></div>
+            </div>
+            <div class="prop-cell">
+              <span id="lbl-agent-model" class="prop-label"></span>
+              <div id="combo-agent-model" class="combo"></div>
+            </div>
+            <div class="prop-cell">
+              <span id="lbl-agent-effort" class="prop-label"></span>
+              <div id="combo-agent-effort" class="combo"></div>
+            </div>
+            <label id="custom-agent-model-wrap" class="prop-cell prop-cell-span" hidden>
+              <span id="lbl-custom-agent-model" class="prop-label"></span>
+              <input id="input-agent-model" class="prop-input" type="text" autocomplete="off" />
+            </label>
+          </div>
+
+          <!-- Utility Badges + Primary CTA -->
+          <div class="deck-footer">
+            <div class="deck-meta">
+              <div class="expected-inline">
+                <span id="lbl-expected-short" class="expected-short-lbl"></span>
+                <div id="combo-expected-model" class="combo combo-inline"></div>
+                <button id="btn-rules" type="button" class="ghost-icon ghost-icon-sm" aria-label="Auto-match rules">
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+                    <circle cx="5.5" cy="4" r="1.4" fill="var(--bg-subtle)" />
+                    <circle cx="10.5" cy="8" r="1.4" fill="var(--bg-subtle)" />
+                    <circle cx="6.5" cy="12" r="1.4" fill="var(--bg-subtle)" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="deck-cta">
+              <button id="btn-cancel" type="button" class="btn btn-danger" hidden></button>
+              <button id="btn-start" type="submit" class="btn btn-primary">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
+                  <path d="M4.2 3.1a.9.9 0 0 1 1.36-.77l7.5 4.9a.9.9 0 0 1 0 1.54l-7.5 4.9A.9.9 0 0 1 4.2 12.9V3.1Z" />
+                </svg>
+                <span id="btn-start-label"></span>
+              </button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- Side-by-side comparison -->
+      <section id="compare-section" class="surface compare-card" hidden>
+        <div class="section-head">
+          <div class="head-left">
+            <h2 id="compare-title"></h2>
+            <span id="compare-similarity" class="pill pill-info mono" hidden></span>
+          </div>
+          <button id="btn-close-compare" type="button" class="btn btn-ghost btn-xs"></button>
+        </div>
+        <div id="compare-grid" class="compare-grid"></div>
+      </section>
+
+      <!-- Main content: Centerpiece Result / Live Probing Stage + History Rail -->
+      <div class="main-grid">
+        <section id="result-section" class="surface result-card">
+          <!-- Compact banner when user peeks at a past record while a probe is running -->
+          <div id="live-peek-banner" class="live-peek-banner" hidden>
+            <div class="head-left">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span id="live-peek-text"></span>
+            </div>
+            <button id="btn-return-live" type="button" class="btn btn-xs"></button>
+          </div>
+
+          <!-- In-place Probing State (replaces previous result while probing!) -->
+          <div id="result-probing" class="probing-stage" hidden>
+            <div class="probing-hero">
+              <div id="probing-mosaic" class="probing-mosaic-frame" aria-hidden="true"></div>
+              <div class="probing-summary">
+                <div class="probing-eyebrow">
+                  <span class="pulse-dot" aria-hidden="true"></span>
+                  <span id="live-title"></span>
+                  <span id="live-elapsed" class="mono muted-xs"></span>
+                </div>
+                <h2 id="probing-target" class="probing-target"></h2>
+                <p id="probing-sub" class="probing-sub"></p>
+              </div>
+            </div>
+            <div id="live-channels" class="channels-grid"></div>
+          </div>
+
+          <div id="result-empty" class="empty-state">
+            <div id="empty-mosaic" class="empty-mosaic" aria-hidden="true"></div>
+            <h2 id="empty-title"></h2>
+            <p id="empty-desc" class="muted"></p>
+            <div id="empty-steps" class="empty-steps"></div>
+          </div>
+          <div id="result-body" hidden></div>
+        </section>
+
+        <aside class="surface history-card">
+          <div class="section-head">
+            <h2 id="history-title"></h2>
+            <div class="history-tools">
+              <button id="btn-compare-mode" type="button" class="btn btn-ghost btn-xs"></button>
+              <button id="btn-clear-history" type="button" class="btn btn-ghost btn-xs"></button>
+            </div>
+          </div>
+          <input id="history-filter" type="search" class="history-filter" />
+          <div id="history-list" class="history-list"></div>
+        </aside>
+      </div>
+    </div>
+
+    <dialog id="lib-modal" class="modal" closedby="any" aria-labelledby="modal-lib-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-lib-title"></h2>
+          <span id="modal-lib-sub" class="muted modal-sub"></span>
+        </div>
+        <div class="modal-head-actions">
+          <button id="btn-sync" type="button" class="toolbar-btn">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7" />
+              <path d="M13.5 2.8v2.5H11" />
+            </svg>
+            <span id="btn-sync-label"></span>
+          </button>
+          <button id="btn-close-lib-modal" type="button" class="btn btn-ghost btn-xs"></button>
+        </div>
+      </div>
+      <div class="modal-controls">
+        <input id="lib-model-search" type="search" class="modal-search" autocomplete="off" />
+        <div id="lib-family-chips" class="family-chips"></div>
+      </div>
+      <div id="lib-model-grid" class="lib-model-grid"></div>
+    </dialog>
+
+    <dialog id="rules-modal" class="modal" closedby="any" aria-labelledby="modal-rules-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-rules-title"></h2>
+          <span id="modal-rules-sub" class="muted modal-sub"></span>
+        </div>
+        <button id="btn-close-rules-modal" type="button" class="btn btn-ghost btn-xs"></button>
+      </div>
+      <div class="modal-controls">
+        <div id="rules-builtin-summary" class="rules-builtin-summary"></div>
+        <form id="rule-add-form" class="rule-add-form">
+          <input id="rule-pattern-input" type="text" autocomplete="off" required />
+          <div id="combo-rule-target" class="combo combo-boxed"></div>
+          <button id="btn-add-rule" type="submit" class="btn btn-primary btn-sm"></button>
+        </form>
+      </div>
+      <div id="rules-list" class="rules-list"></div>
+    </dialog>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
