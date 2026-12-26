@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "model-probe",
   "displayName": "Model Probe",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "Local AI model fingerprint probing for Agents & Providers.",
   "locales": {
     "zh-CN": {
