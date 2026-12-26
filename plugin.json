@@ -4,6 +4,21 @@
   "displayName": "Model Probe",
   "version": "0.1.2",
   "description": "Local AI model fingerprint probing for Agents & Providers.",
+  "author": {
+    "name": "wuyaos",
+    "url": "https://github.com/wuyaos"
+  },
+  "homepage": "https://github.com/wuyaos/kettu-model-probe",
+  "repository": "https://github.com/wuyaos/kettu-model-probe",
+  "license": "MIT",
+  "keywords": [
+    "kettu",
+    "plugin",
+    "model-fingerprint",
+    "ai",
+    "probe",
+    "aimodeltester"
+  ],
   "locales": {
     "zh-CN": {
       "displayName": "指纹探测",
