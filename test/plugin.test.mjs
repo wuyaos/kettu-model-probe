@@ -1030,6 +1030,8 @@ test('local Agent probes run via 0-session headless CLI (process.start) with mul
   const codexSpec = plugin.exports.buildHeadlessCliSpec('codex~pa', 'gpt-5.4', 'high', 'PROMPT', envWin)
   assert.equal(codexSpec.command, 'cmd.exe')
   assert.equal(codexSpec.env.CODEX_HOME, 'C:\\Users\\tester\\.kettu\\agents\\codex~pa')
+  assert.ok(codexSpec.args.includes('-c') && codexSpec.args.includes('approval_policy="never"'))
+  assert.ok(codexSpec.args.includes('--web-search') && codexSpec.args.includes('disabled'))
   assert.ok(codexSpec.args.includes('--ephemeral'))
   assert.equal(codexSpec.stdin, 'PROMPT')
 

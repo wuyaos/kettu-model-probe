@@ -1737,9 +1737,11 @@ function buildHeadlessCliSpec(agentId, model, effort, prompt, envInfo, caps = nu
 
   if (base === 'codex') {
     const binArgs = ['exec']
+    if (hasFlag('--config')) binArgs.push('-c', 'approval_policy="never"')
     if (hasFlag('--ephemeral')) binArgs.push('--ephemeral')
     if (hasFlag('--skip-git-repo-check')) binArgs.push('--skip-git-repo-check')
     if (hasFlag('--sandbox')) binArgs.push('--sandbox', 'read-only')
+    if (hasFlag('--web-search')) binArgs.push('--web-search', 'disabled')
     if (hasFlag('--no-read-memories')) binArgs.push('--no-read-memories')
     if (hasFlag('--no-subagents')) binArgs.push('--no-subagents')
     if (hasFlag('--color')) binArgs.push('--color', 'never')
@@ -1895,9 +1897,24 @@ async function runHeadlessCliChannel(runId, channelIdx, agentId, model, effort, 
 
     const replyText = String(finished.stdout ?? '').trim()
     const parsedCount = extractNumbers(replyText).length
-    if (finished.exitCode !== 0 && parsedCount < 50) {
+    if ((finished.exitCode !== 0 && parsedCount < 50) || (parsedCount === 0 && !replyText)) {
+      const rawStderr = String(finished.stderr ?? '').trim()
+      const meaningfulStderr = rawStderr
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(
+          (l) =>
+            l &&
+            !/^[-=]{4,}$/.test(l) &&
+            !/^OpenAI Codex v/i.test(l) &&
+            !/^(workdir|model|provider|approval|sandbox|reasoning |session id):/i.test(l),
+        )
+      const errLine =
+        meaningfulStderr.find((l) => /error|fail|denied|reject|invalid|timeout|unauthorized|no api key|not found|429|500|502|503/i.test(l)) ||
+        meaningfulStderr.slice(-3).join(' ') ||
+        rawStderr
       const errDetail =
-        String(finished.stderr ?? '').trim() ||
+        errLine ||
         replyText ||
         `CLI exited with code ${finished.exitCode ?? finished.signal ?? 'unknown'}`
       const shortErr = errDetail.replace(/\s+/g, ' ').slice(0, 240)
