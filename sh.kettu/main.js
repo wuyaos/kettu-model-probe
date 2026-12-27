@@ -1364,15 +1364,292 @@ const earlyProcessEvents = new Map()
 /** @type {{ platform: string; home: string } | null} */
 let cachedHostEnv = null
 
+/** @type {Map<string, { ts: number; caps: any }>} */
+const cliCapsCache = new Map()
+const CLI_CAPS_TTL_MS = 5 * 60 * 1000
+
 const HEADLESS_CLI_FAMILIES = new Set(['antigravity', 'codex', 'pi', 'claude'])
 
 /**
- * Whether a local Agent ID supports 0-session headless CLI probing via process.start.
+ * Whether a local Agent ID is eligible for 0-session headless CLI probing via process.start.
+ * Known harnesses are always eligible; other local harnesses are auto-probed via --help.
  * @param {string} agentId
  */
 function canUseHeadlessCli(agentId) {
   const base = String(agentId ?? '').split('~')[0].trim().toLowerCase()
-  return HEADLESS_CLI_FAMILIES.has(base)
+  return Boolean(base && /^[a-z0-9][a-z0-9._-]*$/.test(base))
+}
+
+/**
+ * Extract all --long-flag tokens (lowercased) from CLI --help output.
+ * @param {string} text
+ * @returns {Set<string>}
+ */
+function parseCliHelpFlags(text) {
+  const flags = new Set()
+  const matches = String(text ?? '').match(/--[a-z0-9][a-z0-9-]*/gi) || []
+  for (const m of matches) flags.add(m.toLowerCase())
+  return flags
+}
+
+/**
+ * Parse `pi --list-models` table output into authenticated { provider, model } entries.
+ * @param {string} text
+ * @returns {Array<{ provider: string; model: string }>}
+ */
+function parsePiListModels(text) {
+  const out = []
+  const seen = new Set()
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    if (/^provider\s+model\b/i.test(line)) continue
+    if (/^[-=]+$/.test(line) || /^no models available/i.test(line)) continue
+    const cols = line.split(/\s+/)
+    if (cols.length < 2) continue
+    const provider = cols[0].trim()
+    const model = cols[1].trim()
+    if (!provider || !model || provider.endsWith(':')) continue
+    const key = `${provider.toLowerCase()}/${model.toLowerCase()}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ provider, model })
+  }
+  return out
+}
+
+/**
+ * Resolve a requested Pi model string against dynamically discovered authenticated Pi models.
+ * Automatically corrects unauthenticated provider aliases (e.g. zai/glm-5.3 -> zai-coding-cn/glm-5.3)
+ * and resolves unique bare model names (e.g. glm-5.4 -> zai-coding-cn/glm-5.4).
+ * @param {string} rawModel
+ * @param {Array<{ provider: string; model: string }> | null | undefined} piModels
+ */
+function resolvePiModelSpec(rawModel, piModels) {
+  const text = String(rawModel ?? '').trim()
+  if (!text) return { provider: '', model: '', autoResolvedFrom: null }
+  const list = Array.isArray(piModels) ? piModels : []
+  const lower = text.toLowerCase()
+
+  if (list.length > 0) {
+    // 1) Exact match against known authenticated provider prefixes (longest provider first)
+    let bestExact = null
+    for (const entry of list) {
+      const pLower = entry.provider.toLowerCase()
+      const prefix = `${pLower}/`
+      if (lower.startsWith(prefix)) {
+        const rest = text.slice(prefix.length).trim()
+        if (rest.toLowerCase() === entry.model.toLowerCase()) {
+          if (!bestExact || entry.provider.length > bestExact.provider.length) {
+            bestExact = entry
+          }
+        }
+      }
+    }
+    if (bestExact) {
+      return { provider: bestExact.provider, model: bestExact.model, autoResolvedFrom: null }
+    }
+
+    // 2) Provider prefix present, but that provider isn't authenticated (e.g. zai/glm-5.3 vs zai-coding-cn/glm-5.3)
+    const slash = text.indexOf('/')
+    if (slash > 0 && slash < text.length - 1) {
+      const reqProv = text.slice(0, slash).trim().toLowerCase()
+      const reqModel = text.slice(slash + 1).trim()
+      const reqModelLower = reqModel.toLowerCase()
+      const sameModel = list.filter((e) => e.model.toLowerCase() === reqModelLower)
+      if (sameModel.length > 0) {
+        const familyMatch = sameModel.filter((e) => {
+          const ep = e.provider.toLowerCase()
+          return ep === reqProv || ep.startsWith(`${reqProv}-`) || reqProv.startsWith(`${ep}-`)
+        })
+        if (familyMatch.length === 1) {
+          return {
+            provider: familyMatch[0].provider,
+            model: familyMatch[0].model,
+            autoResolvedFrom: text,
+          }
+        }
+        if (sameModel.length === 1) {
+          return {
+            provider: sameModel[0].provider,
+            model: sameModel[0].model,
+            autoResolvedFrom: text,
+          }
+        }
+      }
+    } else {
+      // 3) Bare model name: if uniquely authenticated under one provider, pin that provider explicitly
+      const sameModel = list.filter((e) => e.model.toLowerCase() === lower)
+      if (sameModel.length === 1) {
+        return {
+          provider: sameModel[0].provider,
+          model: sameModel[0].model,
+          autoResolvedFrom: text,
+        }
+      }
+    }
+  }
+
+  // Fallback: split on first '/' if present
+  const slash = text.indexOf('/')
+  if (slash > 0 && slash < text.length - 1) {
+    return {
+      provider: text.slice(0, slash).trim(),
+      model: text.slice(slash + 1).trim(),
+      autoResolvedFrom: null,
+    }
+  }
+  return { provider: '', model: text, autoResolvedFrom: null }
+}
+
+/**
+ * Determine whether a headless CLI failure is an environment/auth/flag/model-resolution error
+ * that should automatically fall back to a temporary Kettu session.
+ * @param {string} errText
+ */
+function isHeadlessFallbackError(errText) {
+  const s = String(errText ?? '').toLowerCase()
+  if (!s) return false
+  return (
+    /no api key found|not authenticated|unauthorized|login required/.test(s) ||
+    /unknown option|unrecognized option|unexpected argument|invalid option|unknown flag/.test(s) ||
+    /model .* not found|is ambiguous across providers|no models available/.test(s) ||
+    /is not recognized as an internal or external command|command not found|enoent|unsupported headless/.test(s)
+  )
+}
+
+/**
+ * Check if a local profile directory actually exists before injecting profile isolation env vars.
+ * @param {string} dirPath
+ * @param {{ platform: string; home: string }} envInfo
+ */
+async function probeProfileDirExists(dirPath, envInfo) {
+  if (!dirPath || /["&|^<>%\r\n]/.test(dirPath)) return false
+  try {
+    if (envInfo.platform === 'win32') {
+      const r = await kettu.call('process.run', {
+        command: 'cmd.exe',
+        args: ['/d', '/c', `if exist "${dirPath}" (echo __EXIST__) else (echo __MISSING__)`],
+        timeoutMs: 3000,
+      })
+      const out = String(r?.stdout ?? '').trim()
+      if (out === '__MISSING__') return false
+      return true
+    }
+    const r = await kettu.call('process.run', {
+      command: 'sh',
+      args: ['-c', 'if [ -d "$1" ]; then echo __EXIST__; else echo __MISSING__; fi', '_', dirPath],
+      timeoutMs: 3000,
+    })
+    const out = String(r?.stdout ?? '').trim()
+    if (out === '__MISSING__') return false
+    return true
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Dynamically probe local CLI availability, supported --help flags, profile dir, and (for Pi) authenticated models.
+ * Cached for 5 minutes per agentId.
+ * @param {string} agentId
+ * @param {{ platform: string; home: string }} envInfo
+ */
+async function probeHeadlessCliCapabilities(agentId, envInfo) {
+  const id = String(agentId ?? '').trim()
+  const base = id.split('~')[0].toLowerCase()
+  const cached = cliCapsCache.get(id)
+  if (cached && Date.now() - cached.ts < CLI_CAPS_TTL_MS) {
+    return cached.caps
+  }
+
+  const isWin = envInfo.platform === 'win32'
+  const sep = isWin ? '\\' : '/'
+  const hasProfile = id.includes('~') && !/[\\/]|\.\./.test(id)
+  const candidateProfileDir = hasProfile && envInfo.home ? `${envInfo.home}${sep}.kettu${sep}agents${sep}${id}` : ''
+  const wrapWinCmd = (bin, binArgs) =>
+    isWin ? { command: 'cmd.exe', args: ['/d', '/c', bin, ...binArgs] } : { command: bin, args: binArgs }
+
+  const helpCmd =
+    base === 'antigravity'
+      ? { command: 'agy', args: ['--help'] }
+      : base === 'codex'
+        ? wrapWinCmd('codex', ['exec', '--help'])
+        : base === 'pi'
+          ? wrapWinCmd('pi', ['--help'])
+          : base === 'claude'
+            ? wrapWinCmd('claude', ['--help'])
+            : wrapWinCmd(base, ['--help'])
+
+  let available = HEADLESS_CLI_FAMILIES.has(base)
+  /** @type {Set<string> | null} */
+  let flags = null
+  let probed = false
+
+  try {
+    const helpRes = await kettu.call('process.run', {
+      command: helpCmd.command,
+      args: helpCmd.args,
+      timeoutMs: 6000,
+    })
+    const combined = `${helpRes?.stdout ?? ''}\n${helpRes?.stderr ?? ''}`.trim()
+    if (combined) {
+      probed = true
+      if (
+        helpRes?.exitCode !== 0 &&
+        /not recognized as an internal or external command|command not found|enoent|no such file/i.test(combined)
+      ) {
+        available = false
+      } else {
+        flags = parseCliHelpFlags(combined)
+        if (!HEADLESS_CLI_FAMILIES.has(base)) {
+          const supportsPrint = flags.has('--print') || /(^|\s)-p\b/.test(combined)
+          available = helpRes?.exitCode === 0 && supportsPrint && flags.has('--model')
+        } else {
+          available = helpRes?.exitCode === 0 || flags.size > 0
+        }
+      }
+    }
+  } catch {
+    // Keep default availability for known harnesses (and test harness compatibility)
+  }
+
+  let profileDir = ''
+  if (candidateProfileDir) {
+    const exists = await probeProfileDirExists(candidateProfileDir, envInfo)
+    if (exists) profileDir = candidateProfileDir
+  }
+
+  /** @type {Array<{ provider: string; model: string }>} */
+  let piModels = []
+  if (base === 'pi' && available) {
+    const piEnv = profileDir
+      ? { PI_CODING_AGENT_DIR: profileDir, USERPROFILE: profileDir, HOME: profileDir }
+      : undefined
+    const argCandidates =
+      flags && !flags.has('--no-extensions')
+        ? [['--list-models']]
+        : [['--no-extensions', '--list-models'], ['--list-models']]
+    for (const listArgs of argCandidates) {
+      try {
+        const lmRes = await kettu.call('process.run', {
+          ...wrapWinCmd('pi', listArgs),
+          ...(piEnv ? { env: piEnv } : {}),
+          timeoutMs: 8000,
+        })
+        if (lmRes?.exitCode === 0 && lmRes?.stdout) {
+          piModels = parsePiListModels(lmRes.stdout)
+          break
+        }
+      } catch {
+        // Non-fatal: try next candidate or fall back to direct model string splitting
+      }
+    }
+  }
+
+  const caps = { available, flags, probed, profileDir, piModels }
+  cliCapsCache.set(id, { ts: Date.now(), caps })
+  return caps
 }
 
 /**
@@ -1430,56 +1707,66 @@ async function getHostEnvInfo() {
  * @param {string} prompt
  * @param {{ platform: string; home: string }} envInfo
  */
-function buildHeadlessCliSpec(agentId, model, effort, prompt, envInfo) {
+function buildHeadlessCliSpec(agentId, model, effort, prompt, envInfo, caps = null) {
   const id = String(agentId ?? '').trim()
   const base = id.split('~')[0].toLowerCase()
   const hasProfile = id.includes('~')
   const isWin = envInfo.platform === 'win32'
   const sep = isWin ? '\\' : '/'
-  const profileDir = hasProfile && envInfo.home ? `${envInfo.home}${sep}.kettu${sep}agents${sep}${id}` : ''
+  const profileDir =
+    caps && typeof caps.profileDir === 'string'
+      ? caps.profileDir
+      : hasProfile && envInfo.home
+        ? `${envInfo.home}${sep}.kettu${sep}agents${sep}${id}`
+        : ''
+  const flags = caps?.flags instanceof Set ? caps.flags : null
+  const hasFlag = (f) => !flags || flags.has(f)
   const wrapWinCmd = (bin, binArgs) =>
     isWin ? { command: 'cmd.exe', args: ['/d', '/c', bin, ...binArgs] } : { command: bin, args: binArgs }
 
   if (base === 'antigravity') {
-    const args = ['--disable-slash-commands', '--output-format', 'text']
-    if (model) args.push('--model', model)
-    if (effort) args.push('--effort', effort)
+    const args = []
+    if (hasFlag('--disable-slash-commands')) args.push('--disable-slash-commands')
+    if (hasFlag('--output-format')) args.push('--output-format', 'text')
+    if (model && hasFlag('--model')) args.push('--model', model)
+    if (effort && hasFlag('--effort')) args.push('--effort', effort)
     args.push('-p', prompt)
     const env = profileDir ? { USERPROFILE: profileDir, HOME: profileDir } : undefined
     return { command: 'agy', args, env, stdin: null }
   }
 
   if (base === 'codex') {
-    const binArgs = [
-      'exec',
-      '--ephemeral',
-      '--skip-git-repo-check',
-      '--sandbox',
-      'read-only',
-      '--no-read-memories',
-      '--no-subagents',
-      '--color',
-      'never',
-    ]
-    if (model) binArgs.push('--model', model)
-    if (effort) binArgs.push('--effort', effort)
+    const binArgs = ['exec']
+    if (hasFlag('--ephemeral')) binArgs.push('--ephemeral')
+    if (hasFlag('--skip-git-repo-check')) binArgs.push('--skip-git-repo-check')
+    if (hasFlag('--sandbox')) binArgs.push('--sandbox', 'read-only')
+    if (hasFlag('--no-read-memories')) binArgs.push('--no-read-memories')
+    if (hasFlag('--no-subagents')) binArgs.push('--no-subagents')
+    if (hasFlag('--color')) binArgs.push('--color', 'never')
+    if (model && hasFlag('--model')) binArgs.push('--model', model)
+    if (effort && hasFlag('--effort')) binArgs.push('--effort', effort)
     binArgs.push('-')
     const env = profileDir ? { CODEX_HOME: profileDir } : undefined
     return { ...wrapWinCmd('codex', binArgs), env, stdin: prompt }
   }
 
   if (base === 'pi') {
-    const binArgs = [
-      '-p',
-      '--no-session',
-      '--no-tools',
-      '--no-extensions',
-      '--no-mcp',
-      '--no-skills',
-      '--no-context-files',
-    ]
-    if (model) binArgs.push('--model', model)
-    if (effort) binArgs.push('--thinking', effort)
+    const binArgs = ['-p']
+    if (hasFlag('--no-session')) binArgs.push('--no-session')
+    if (hasFlag('--no-tools')) binArgs.push('--no-tools')
+    if (hasFlag('--no-extensions')) binArgs.push('--no-extensions')
+    if (hasFlag('--no-mcp')) binArgs.push('--no-mcp')
+    if (hasFlag('--no-skills')) binArgs.push('--no-skills')
+    if (hasFlag('--no-context-files')) binArgs.push('--no-context-files')
+    if (model) {
+      const resolved = resolvePiModelSpec(model, caps?.piModels)
+      if (resolved.provider && hasFlag('--provider') && hasFlag('--model')) {
+        binArgs.push('--provider', resolved.provider, '--model', resolved.model)
+      } else if (hasFlag('--model')) {
+        binArgs.push('--model', resolved.provider ? `${resolved.provider}/${resolved.model}` : resolved.model)
+      }
+    }
+    if (effort && hasFlag('--thinking')) binArgs.push('--thinking', effort)
     const env = profileDir
       ? { PI_CODING_AGENT_DIR: profileDir, USERPROFILE: profileDir, HOME: profileDir }
       : undefined
@@ -1487,13 +1774,25 @@ function buildHeadlessCliSpec(agentId, model, effort, prompt, envInfo) {
   }
 
   if (base === 'claude') {
-    const binArgs = ['-p', '--no-session-persistence', '--tools', '']
-    if (model) binArgs.push('--model', model)
-    if (effort) binArgs.push('--effort', effort)
+    const binArgs = ['-p']
+    if (hasFlag('--no-session-persistence')) binArgs.push('--no-session-persistence')
+    if (hasFlag('--tools')) binArgs.push('--tools', '')
+    if (model && hasFlag('--model')) binArgs.push('--model', model)
+    if (effort && hasFlag('--effort')) binArgs.push('--effort', effort)
     const env = profileDir
       ? { CLAUDE_CONFIG_DIR: profileDir, USERPROFILE: profileDir, HOME: profileDir }
       : undefined
     return { ...wrapWinCmd('claude', binArgs), env, stdin: prompt }
+  }
+
+  // Generic auto-detected CLI (when --help confirmed --print/-p and --model)
+  if (caps?.available && flags && flags.has('--model')) {
+    const binArgs = [flags.has('--print') ? '--print' : '-p']
+    if (model) binArgs.push('--model', model)
+    if (effort && flags.has('--effort')) binArgs.push('--effort', effort)
+    else if (effort && flags.has('--thinking')) binArgs.push('--thinking', effort)
+    const env = profileDir ? { USERPROFILE: profileDir, HOME: profileDir } : undefined
+    return { ...wrapWinCmd(base, binArgs), env, stdin: prompt }
   }
 
   return null
@@ -1508,9 +1807,20 @@ function buildHeadlessCliSpec(agentId, model, effort, prompt, envInfo) {
  * @param {string} effort
  * @param {{ expected_count: number; prompt: string }} spec
  */
-async function runHeadlessCliChannel(runId, channelIdx, agentId, model, effort, spec) {
+async function runHeadlessCliChannel(runId, channelIdx, agentId, model, effort, spec, caps = null) {
   const envInfo = await getHostEnvInfo()
-  const cli = buildHeadlessCliSpec(agentId, model, effort, spec.prompt, envInfo)
+  const resolvedCaps = caps ?? (await probeHeadlessCliCapabilities(agentId, envInfo))
+  if (!resolvedCaps.available) {
+    return {
+      text: '',
+      expected_count: spec.expected_count,
+      actualModel: model || null,
+      truncated: false,
+      error: `Headless CLI unavailable for ${agentId}`,
+      shouldFallback: true,
+    }
+  }
+  const cli = buildHeadlessCliSpec(agentId, model, effort, spec.prompt, envInfo, resolvedCaps)
   if (!cli) {
     throw new Error(`Unsupported headless agent CLI: ${agentId}`)
   }
@@ -1591,13 +1901,20 @@ async function runHeadlessCliChannel(runId, channelIdx, agentId, model, effort, 
         replyText ||
         `CLI exited with code ${finished.exitCode ?? finished.signal ?? 'unknown'}`
       const shortErr = errDetail.replace(/\s+/g, ' ').slice(0, 240)
-      update({ state: 'error', numbers: parsedCount, error: shortErr })
+      const shouldFallback = parsedCount === 0 && isHeadlessFallbackError(shortErr)
+      console.warn(
+        `[model-probe] headless CLI failed (agent=${agentId}, model=${model || 'default'}, effort=${effort || 'default'}, exit=${finished.exitCode ?? finished.signal ?? 'unknown'}): ${shortErr}`,
+      )
+      if (!shouldFallback) {
+        update({ state: 'error', numbers: parsedCount, error: shortErr })
+      }
       return {
         text: replyText,
         expected_count: spec.expected_count,
         actualModel: model || null,
         truncated: false,
         error: shortErr,
+        shouldFallback,
       }
     }
 
@@ -1616,8 +1933,16 @@ async function runHeadlessCliChannel(runId, channelIdx, agentId, model, effort, 
       await kettu.call('process.kill', { id: procId }).catch(() => {})
     }
     const msg = String(err instanceof Error ? err.message : err)
-    update({ state: 'error', error: msg })
-    return { text: '', expected_count: spec.expected_count, error: msg }
+    const shouldFallback = isHeadlessFallbackError(msg)
+    if (!shouldFallback) {
+      update({ state: 'error', error: msg })
+    }
+    return {
+      text: '',
+      expected_count: spec.expected_count,
+      error: msg,
+      shouldFallback,
+    }
   }
 }
 
@@ -2285,6 +2610,7 @@ async function discoverHostAgents(hostId) {
  * Gather available providers, local + paired remote hosts, and agents (with real models & effort levels).
  */
 async function discoverTargets() {
+  cliCapsCache.clear()
   const [providersRaw, targetsRes, listAgentsRes, wsAgentsRes, sessionsRes] = await Promise.all([
     kettu.call('providers.list').catch(() => []),
     kettu.call('tools.call', 'list_targets', {}).catch(() => null),
@@ -3193,6 +3519,8 @@ async function runAgentChannel(runId, index, agentId, modelOverride, effortOverr
   try {
     if (activeRun && activeRun.runId === runId) {
       activeRun.channels[index].state = 'starting'
+      activeRun.channels[index].numbers = 0
+      activeRun.channels[index].error = null
       broadcastRunProgress()
     }
 
@@ -3495,17 +3823,36 @@ async function startProbe(req) {
   try {
     // Load reference library concurrently with sampling so total latency is minimized
     const libPromise = ensureLibraryLoaded({ force: false })
-    const useHeadlessCli =
-      channel === 'agent' && !isRemoteHost && !silentRoute && !req.forceSession && canUseHeadlessCli(agentId)
+    const eligibleHeadless =
+      channel === 'agent' &&
+      !isRemoteHost &&
+      !silentRoute &&
+      !declaredModel.startsWith('kettu-provider:') &&
+      !req.forceSession &&
+      canUseHeadlessCli(agentId)
+
+    const headlessCaps = eligibleHeadless
+      ? await probeHeadlessCliCapabilities(agentId, await getHostEnvInfo())
+      : null
+    const useHeadlessCli = Boolean(eligibleHeadless && headlessCaps?.available)
 
     const runOne = async (/** @type {{ expected_count: number; prompt: string }} */ spec, /** @type {number} */ idx) => {
-      const out = await (channel === 'provider'
-        ? runProviderChannel(runId, idx, providerId, declaredModel, spec)
-        : silentRoute
-          ? runProviderChannel(runId, idx, silentRoute.providerId, silentRoute.modelId, spec)
-          : useHeadlessCli
-            ? runHeadlessCliChannel(runId, idx, agentId, declaredModel, declaredEffort, spec)
-            : runAgentChannel(runId, idx, agentId, declaredModel, declaredEffort, spec, hostId))
+      let out
+      if (channel === 'provider') {
+        out = await runProviderChannel(runId, idx, providerId, declaredModel, spec)
+      } else if (silentRoute) {
+        out = await runProviderChannel(runId, idx, silentRoute.providerId, silentRoute.modelId, spec)
+      } else if (useHeadlessCli) {
+        out = await runHeadlessCliChannel(runId, idx, agentId, declaredModel, declaredEffort, spec, headlessCaps)
+        if (out?.shouldFallback && activeRun && activeRun.runId === runId && !activeRun.cancelled) {
+          console.warn(
+            `[model-probe] headless CLI fallback -> session (agent=${agentId}, model=${declaredModel || 'default'}): ${out.error || 'unavailable'}`,
+          )
+          out = await runAgentChannel(runId, idx, agentId, declaredModel, declaredEffort, spec, hostId)
+        }
+      } else {
+        out = await runAgentChannel(runId, idx, agentId, declaredModel, declaredEffort, spec, hostId)
+      }
       if (activeRun && activeRun.runId === runId && !activeRun.cancelled) {
         refreshSessionStatusbars(await loadHistory(), locale).catch(() => {})
       }
@@ -3842,6 +4189,10 @@ kettu.on('process.output', ({ id, stream, text }) => {
   if (!entry) {
     let early = earlyProcessEvents.get(id)
     if (!early) {
+      if (earlyProcessEvents.size >= 32) {
+        const oldest = earlyProcessEvents.keys().next().value
+        if (oldest !== undefined) earlyProcessEvents.delete(oldest)
+      }
       early = { stdout: '', stderr: '' }
       earlyProcessEvents.set(id, early)
     }
@@ -3867,6 +4218,10 @@ kettu.on('process.exit', ({ id, exitCode, signal }) => {
   if (!entry) {
     let early = earlyProcessEvents.get(id)
     if (!early) {
+      if (earlyProcessEvents.size >= 32) {
+        const oldest = earlyProcessEvents.keys().next().value
+        if (oldest !== undefined) earlyProcessEvents.delete(oldest)
+      }
       early = { stdout: '', stderr: '' }
       earlyProcessEvents.set(id, early)
     }
@@ -4257,6 +4612,11 @@ exports.computeFingerprintColors = computeFingerprintColors
 exports.parseListTargetsText = parseListTargetsText
 exports.buildHeadlessCliSpec = buildHeadlessCliSpec
 exports.canUseHeadlessCli = canUseHeadlessCli
+exports.parseCliHelpFlags = parseCliHelpFlags
+exports.parsePiListModels = parsePiListModels
+exports.resolvePiModelSpec = resolvePiModelSpec
+exports.isHeadlessFallbackError = isHeadlessFallbackError
+exports.probeHeadlessCliCapabilities = probeHeadlessCliCapabilities
 exports.parseListAgentsText = parseListAgentsText
 exports.parseGetSessionResult = parseGetSessionResult
 exports.discoverTargets = discoverTargets

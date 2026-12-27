@@ -2,8 +2,8 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "model-probe",
   "displayName": "Model Probe",
-  "version": "0.1.2",
-  "description": "Local AI model fingerprint probing for Agents & Providers.",
+  "version": "0.1.4",
+  "description": "Local AI model fingerprint probing for Agents & Providers, using the aimodeltester.com algorithm and reference bank.",
   "author": {
     "name": "wuyaos",
     "url": "https://github.com/wuyaos"
@@ -21,8 +21,8 @@
   ],
   "locales": {
     "zh-CN": {
-      "displayName": "指纹探测",
-      "description": "本地模型行为指纹探测，支持 0 会话 Agent、远程电脑与 Provider。"
+      "displayName": "模型指纹探测",
+      "description": "本地模型行为指纹探测，支持 0 会话 Agent、远程电脑与 Provider；使用 aimodeltester.com 的算法与参考库。"
     }
   },
   "extensions": {
@@ -32,11 +32,11 @@
       "api": 1,
       "title": {
         "en": "Model Probe",
-        "zh-CN": "指纹"
+        "zh-CN": "模型指纹探测"
       },
       "description": {
-        "en": "Local AI model fingerprint probing for Agents & Providers.",
-        "zh-CN": "本地模型行为指纹探测与跨时间对比。"
+        "en": "Local AI model fingerprint probing for Agents & Providers, using the aimodeltester.com algorithm and reference bank.",
+        "zh-CN": "本地模型行为指纹探测与跨时间对比，使用 aimodeltester.com 的算法与参考库。"
       },
       "script": "./sh.kettu/main.js",
       "permissions": [

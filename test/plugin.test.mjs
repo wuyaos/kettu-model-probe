@@ -1055,9 +1055,140 @@ test('local Agent probes run via 0-session headless CLI (process.start) with mul
   assert.equal(record.verdict, 'match')
   assert.equal(plugin.sessionActions.length, 0, 'Must create ZERO Kettu sessions!')
   assert.equal(plugin.programs.length, 3, 'Must launch 3 headless CLI processes')
-  const agyCmds = plugin.commands.filter((c) => c.command === 'agy')
+  const agyCmds = plugin.commands.filter((c) => c.command === 'agy' && !c.args?.includes('--help'))
   assert.equal(agyCmds.length, 3)
   for (const cmd of agyCmds) {
     assert.equal(cmd.env.USERPROFILE, 'C:\\Users\\tester\\.kettu\\agents\\antigravity~11')
   }
+})
+
+test('dynamic CLI --help flag detection and pi --list-models authenticated provider auto-matching', async () => {
+  const detectorBuf = buildSyntheticDetectorBinary()
+  const paletteObj = buildSyntheticPalette()
+  let seqIdx = 0
+
+  const piHelpText = [
+    'Usage: pi [options]',
+    '  -p, --print         Print mode',
+    '  --provider <name>   Provider name',
+    '  --model <id>        Model id',
+    '  --no-session        Ephemeral',
+    '  --no-tools          Disable tools',
+    '  --no-extensions     Disable extensions',
+    '  --thinking <level>  Thinking level',
+  ].join('\n')
+
+  const piModelsTable = [
+    'provider        model          context  max-out  thinking  images',
+    'zai-coding-cn   glm-5.3        1M       131.1K   yes       no',
+    'zai-coding-cn   glm-5.4        1M       131.1K   yes       yes',
+    'pa-completions  GLM-5.3        1M       1.0M     yes       no',
+  ].join('\n')
+
+  const plugin = loadPlugin(PLUGIN_ROOT, {
+    fetch: makeFakeFetch(detectorBuf, paletteObj, []),
+    processRun: (cmd) => {
+      const joined = [cmd.command, ...(cmd.args ?? [])].join(' ')
+      if (joined.includes('%USERPROFILE%')) return { exitCode: 0, stdout: 'C:\\Users\\tester\r\n' }
+      if (joined.includes('pi --help')) return { exitCode: 0, stdout: piHelpText }
+      if (joined.includes('--list-models')) return { exitCode: 0, stdout: piModelsTable }
+      return { exitCode: 1, stdout: '' }
+    },
+    processStart: (prog) => {
+      const idx = seqIdx++
+      setTimeout(async () => {
+        await prog.output(makeModelLikeSequence(310, 1, 140, 10 + idx * 10), 'stdout')
+        await prog.exit(0)
+      }, 10)
+    },
+  })
+
+  // Direct pure-function checks
+  const parsed = plugin.exports.parsePiListModels(piModelsTable)
+  assert.equal(parsed.length, 3)
+  const resolvedAlias = plugin.exports.resolvePiModelSpec('zai/glm-5.3', parsed)
+  assert.equal(resolvedAlias.provider, 'zai-coding-cn')
+  assert.equal(resolvedAlias.model, 'glm-5.3')
+  assert.equal(resolvedAlias.autoResolvedFrom, 'zai/glm-5.3')
+
+  const resolvedBare = plugin.exports.resolvePiModelSpec('glm-5.4', parsed)
+  assert.equal(resolvedBare.provider, 'zai-coding-cn')
+  assert.equal(resolvedBare.model, 'glm-5.4')
+
+  // End-to-end probe: zai/glm-5.3 auto-corrects to --provider zai-coding-cn --model glm-5.3
+  // and omits unsupported --no-mcp / --no-skills / --no-context-files flags!
+  const record = await plugin.exports.startProbe({
+    channel: 'agent',
+    hostId: 'local',
+    agentId: 'pi',
+    agentName: 'Pi',
+    model: 'zai/glm-5.3',
+    effort: 'high',
+  })
+
+  assert.equal(record.usedOutputs, 3)
+  assert.equal(plugin.sessionActions.length, 0)
+  assert.equal(plugin.programs.length, 3)
+  for (const p of plugin.programs) {
+    const args = p.options.args
+    const pIdx = args.indexOf('--provider')
+    const mIdx = args.indexOf('--model')
+    assert.ok(pIdx > 0 && args[pIdx + 1] === 'zai-coding-cn')
+    assert.ok(mIdx > 0 && args[mIdx + 1] === 'glm-5.3')
+    assert.ok(!args.includes('--no-mcp'), 'Must omit flags not present in --help')
+    assert.ok(!args.includes('--no-skills'), 'Must omit flags not present in --help')
+  }
+})
+
+test('headless CLI auth/flag error automatically falls back to temporary Kettu session and archives it', async () => {
+  const detectorBuf = buildSyntheticDetectorBinary()
+  const paletteObj = buildSyntheticPalette()
+  let sessSeq = 0
+
+  const plugin = loadPlugin(PLUGIN_ROOT, {
+    fetch: makeFakeFetch(detectorBuf, paletteObj, []),
+    sessions: [
+      { id: 'fb-1', title: 'Fallback 1', project: '/scratch', agent: 'pi', model: 'zai/glm-5.3', state: 'idle', archived: false },
+      { id: 'fb-2', title: 'Fallback 2', project: '/scratch', agent: 'pi', model: 'zai/glm-5.3', state: 'idle', archived: false },
+      { id: 'fb-3', title: 'Fallback 3', project: '/scratch', agent: 'pi', model: 'zai/glm-5.3', state: 'idle', archived: false },
+    ],
+    turns: {
+      'fb-1': [{ number: 1, agent: 'pi', user: 'p1', assistant: makeModelLikeSequence(310, 1, 140, 10) }],
+      'fb-2': [{ number: 1, agent: 'pi', user: 'p2', assistant: makeModelLikeSequence(310, 1, 140, 20) }],
+      'fb-3': [{ number: 1, agent: 'pi', user: 'p3', assistant: makeModelLikeSequence(310, 1, 140, 30) }],
+    },
+    processRun: (cmd) => {
+      const joined = [cmd.command, ...(cmd.args ?? [])].join(' ')
+      if (joined.includes('%USERPROFILE%')) return { exitCode: 0, stdout: 'C:\\Users\\tester\r\n' }
+      if (joined.includes('pi --help')) return { exitCode: 0, stdout: 'Usage: pi -p --provider --model' }
+      if (joined.includes('--list-models')) return { exitCode: 0, stdout: 'No models available.' }
+      return { exitCode: 1, stdout: '' }
+    },
+    processStart: (prog) => {
+      setTimeout(async () => {
+        await prog.output('No API key found for zai. Use /login to log into a provider.', 'stderr')
+        await prog.exit(1)
+      }, 10)
+    },
+    toolsCall: async (call) => {
+      if (call.name === 'start_session') {
+        sessSeq++
+        return { text: `Started session fb-${sessSeq}`, data: { id: `fb-${sessSeq}` }, failed: false }
+      }
+      return { text: '', data: null, failed: true }
+    },
+  })
+
+  const record = await plugin.exports.startProbe({
+    channel: 'agent',
+    hostId: 'local',
+    agentId: 'pi',
+    agentName: 'Pi',
+    model: 'zai/glm-5.3',
+  })
+
+  assert.equal(record.usedOutputs, 3)
+  assert.equal(record.topMatch, 'claude-opus-4.8')
+  assert.equal(sessSeq, 3, 'All 3 failed headless channels should seamlessly fall back to Kettu sessions')
+  assert.equal(plugin.sessionActions.filter((a) => a.call === 'sessions.archive').length, 3)
 })

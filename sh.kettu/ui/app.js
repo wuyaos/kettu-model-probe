@@ -818,16 +818,7 @@ function getCurrentHostInfo() {
   }
 }
 
-function isAgentSilentRouted() {
-  if (state.mode !== 'agent') return false
-  if (state.hostId && state.hostId !== 'local') return false
-  if (comboAgentEffort.getValue()) return false
-  const modelVal = comboAgentModel.getValue()
-  const modelId = modelVal === '__custom__' ? $('input-agent-model').value.trim() : modelVal
-  const m = String(modelId).match(/^kettu-provider:([^/]+)\/(.+)$/)
-  if (!m) return false
-  return state.targets.providers.some((p) => p.id === m[1])
-}
+
 
 function updateChannelTag() {
   // Intentionally no-op: mode & host are already clear from the tab and property sheet.
