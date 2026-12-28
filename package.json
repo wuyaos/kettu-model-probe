@@ -1,6 +1,6 @@
 {
   "name": "model-probe",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Local AI model fingerprint probing plugin for Kettu (Agents & Model Providers)",
   "license": "MIT",
   "author": "wuyaos <https://github.com/wuyaos>",

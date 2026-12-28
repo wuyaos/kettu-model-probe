@@ -522,6 +522,10 @@ function createComboSelect(rootEl, { onChange }) {
       }
       listEl.appendChild(btn)
     })
+    const activeEl = listEl.querySelector('.combo-option.active-kbd')
+    if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+      activeEl.scrollIntoView({ block: 'nearest' })
+    }
   }
 
   const api = {
@@ -2182,7 +2186,27 @@ $('btn-close-compare').onclick = () => {
   renderCompare()
   renderHistory()
 }
-$('btn-clear-history').onclick = () => kettu.postMessage({ type: 'history:clear' })
+let clearHistoryArmTimer = null
+let clearHistoryArmed = false
+function disarmClearHistory() {
+  clearHistoryArmed = false
+  if (clearHistoryArmTimer) {
+    clearTimeout(clearHistoryArmTimer)
+    clearHistoryArmTimer = null
+  }
+  const btn = $('btn-clear-history')
+  if (btn) btn.textContent = t().clearHistory
+}
+$('btn-clear-history').onclick = () => {
+  if (!clearHistoryArmed) {
+    clearHistoryArmed = true
+    $('btn-clear-history').textContent = state.locale === 'zh' ? '确认清空?' : 'Confirm?'
+    clearHistoryArmTimer = setTimeout(disarmClearHistory, 5000)
+    return
+  }
+  disarmClearHistory()
+  kettu.postMessage({ type: 'history:clear' })
+}
 $('history-filter').oninput = (ev) => {
   state.filterText = ev.target.value
   renderHistory()

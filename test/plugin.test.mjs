@@ -1194,3 +1194,182 @@ test('headless CLI auth/flag error automatically falls back to temporary Kettu s
   assert.equal(sessSeq, 3, 'All 3 failed headless channels should seamlessly fall back to Kettu sessions')
   assert.equal(plugin.sessionActions.filter((a) => a.call === 'sessions.archive').length, 3)
 })
+
+test('chunked async binary decode, zero-copy/unaligned hydration, and large codecs yield periodically with byte-identical output', async () => {
+  const plugin = loadPlugin(PLUGIN_ROOT, {})
+
+  // 1) Large Base64 & UTF-8 & concatBytes async codecs yield multiple times and match sync output
+  const rawLarge = new Uint8Array(120 * 1024)
+  for (let i = 0; i < rawLarge.length; i++) rawLarge[i] = (i * 31 + 7) & 0xff
+  let encYields = 0
+  const b64Async = await plugin.exports.encodeBase64Async(rawLarge, async () => {
+    encYields++
+  })
+  assert.ok(encYields >= 2, `Expected >=2 yields during encodeBase64Async, got ${encYields}`)
+  assert.equal(b64Async, plugin.exports.encodeBase64(rawLarge))
+
+  let decYields = 0
+  const decAsync = await plugin.exports.decodeBase64Async(b64Async, async () => {
+    decYields++
+  })
+  assert.ok(decYields >= 2, `Expected >=2 yields during decodeBase64Async, got ${decYields}`)
+  assert.deepEqual(Array.from(decAsync.subarray(0, 64)), Array.from(rawLarge.subarray(0, 64)))
+  assert.equal(decAsync.length, rawLarge.length)
+
+  const utf8Sample = new TextEncoder().encode('model-probe-指纹-'.repeat(6000))
+  let utf8Yields = 0
+  const utf8Str = await plugin.exports.decodeUtf8Async(utf8Sample, async () => {
+    utf8Yields++
+  })
+  assert.ok(utf8Yields >= 1, 'Expected >=1 yield during decodeUtf8Async')
+  assert.equal(utf8Str, plugin.exports.decodeUtf8(utf8Sample))
+
+  let concatYields = 0
+  const joined = await plugin.exports.concatBytesAsync(
+    [new Uint8Array(700 * 1024), new Uint8Array(700 * 1024), new Uint8Array(200 * 1024)],
+    async () => {
+      concatYields++
+    },
+  )
+  assert.ok(concatYields >= 1, 'Expected >=1 yield during concatBytesAsync')
+  assert.equal(joined.length, 1600 * 1024)
+
+  // 2) decodeDetectorBinaryAsync yields across chunks and matches sync decode byte-for-byte
+  const detectorBuf = buildSyntheticDetectorBinary()
+  const syncDecoded = plugin.exports.decodeDetectorBinary(detectorBuf)
+  let binYields = 0
+  let progressCalls = 0
+  const asyncDecoded = await plugin.exports.decodeDetectorBinaryAsync(detectorBuf, {
+    chunkFloats: 1024,
+    yieldFn: async () => {
+      binYields++
+    },
+    onProgress: () => {
+      progressCalls++
+    },
+  })
+  assert.ok(binYields >= 1, 'Expected at least 1 host yield during decodeDetectorBinaryAsync')
+  assert.ok(progressCalls >= 1, 'Expected decode progress callbacks')
+  assert.equal(asyncDecoded.floatOffset, syncDecoded.floatOffset)
+  assert.equal(asyncDecoded.compactHeader, syncDecoded.compactHeader)
+  assert.deepEqual(Array.from(asyncDecoded.rankerFloatBytes), Array.from(syncDecoded.rankerFloatBytes))
+  const collectFloats = (node, out = []) => {
+    if (ArrayBuffer.isView(node)) {
+      for (let i = 0; i < node.length; i++) out.push(node[i])
+      return out
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) collectFloats(item, out)
+    } else if (node && typeof node === 'object') {
+      for (const k of Object.keys(node)) collectFloats(node[k], out)
+    }
+    return out
+  }
+  const syncFloats = collectFloats(syncDecoded.detector)
+  assert.ok(syncFloats.length > 0)
+  assert.deepEqual(collectFloats(asyncDecoded.detector), syncFloats)
+
+  // 3) Unaligned Uint8Array buffer (byteOffset % 4 !== 0) still hydrates accurately via chunked DataView path
+  const padded = new Uint8Array(syncDecoded.rankerFloatBytes.length + 1)
+  padded.set(syncDecoded.rankerFloatBytes, 1)
+  const unaligned = padded.subarray(1)
+  assert.notEqual(unaligned.byteOffset % 4, 0)
+  const hydratedUnaligned = await plugin.exports.hydrateDetectorFromCompactAsync(
+    syncDecoded.compactHeader,
+    unaligned,
+    syncDecoded.floatOffset,
+    { chunkFloats: 1024, yieldFn: async () => {} },
+  )
+  assert.deepEqual(collectFloats(hydratedUnaligned), syncFloats)
+})
+
+test('analyzeOutputsAsync yields periodically and matches sync analyzeOutputs exactly', async () => {
+  const plugin = loadPlugin(PLUGIN_ROOT, {})
+  const detectorBuf = buildSyntheticDetectorBinary()
+  const { detector } = plugin.exports.decodeDetectorBinary(detectorBuf)
+  const samples = [
+    { text: makeModelLikeSequence(310, 1, 140, 10), expected_count: 310 },
+    { text: makeModelLikeSequence(310, 1, 140, 20), expected_count: 310 },
+    { text: makeModelLikeSequence(310, 1, 140, 30), expected_count: 310 },
+  ]
+  const syncRes = plugin.exports.analyzeOutputs(samples, detector, {}, { allowPartial: true })
+  let yields = 0
+  const asyncRes = await plugin.exports.analyzeOutputsAsync(
+    samples,
+    detector,
+    {},
+    { allowPartial: true },
+    async () => {
+      yields++
+    },
+  )
+  assert.ok(yields >= 3, `Expected >=3 yields in analyzeOutputsAsync, got ${yields}`)
+  assert.equal(asyncRes.decision, syncRes.decision)
+  assert.equal(asyncRes.prediction, syncRes.prediction)
+  assert.equal(asyncRes.probability, syncRes.probability)
+  assert.deepEqual(
+    asyncRes.candidates.map((c) => ({ model: c.model, score: c.score, probability: c.probability })),
+    syncRes.candidates.map((c) => ({ model: c.model, score: c.score, probability: c.probability })),
+  )
+})
+
+test('corrupted ranker storage cache is safely cleared and recovers via fresh download', async () => {
+  const detectorBuf = buildSyntheticDetectorBinary()
+  const paletteObj = buildSyntheticPalette()
+
+  const plugin = loadPlugin(PLUGIN_ROOT, {
+    fetch: makeFakeFetch(detectorBuf, paletteObj, []),
+    storage: {
+      'mp:ranker:header:v1': {
+        headerText: '{"schema":"shared-detector-v2","model_ids":["a"]}',
+        chunkCount: 1,
+        floatOffset: 0,
+        byteLength: 4096,
+      },
+      'mp:ranker:chunk:v1:0': 'AAAA',
+    },
+  })
+
+  const loaded = await plugin.exports.ensureLibraryLoaded({ force: false })
+  assert.ok(loaded.detector)
+  assert.equal(loaded.detector.model_ids.length, 2)
+  assert.equal(loaded.meta.cachedOnDisk, true)
+})
+
+test('startProbe cleans up orphaned headless processes when library download fails and ui.message reports validation errors', async () => {
+  const plugin = loadPlugin(PLUGIN_ROOT, {
+    fetch: async () => ({ status: 503, headers: {}, body: 'Service Unavailable' }),
+    processRun: (cmd) => {
+      const joined = [cmd.command, ...(cmd.args ?? [])].join(' ')
+      if (joined.includes('%USERPROFILE%')) return { exitCode: 0, stdout: 'C:\\Users\\tester\r\n' }
+      if (joined.includes('agy --help')) return { exitCode: 0, stdout: 'Usage: agy --model --effort -p' }
+      return { exitCode: 1, stdout: '' }
+    },
+    processStart: () => {
+      // Intentionally never exits until killed
+    },
+  })
+
+  await plugin.emit('ui.message', {
+    view: 'probe',
+    frame: 'f-err',
+    message: { type: 'probe:start', channel: 'provider', providerId: '' },
+  })
+  const errMsg = plugin.posted.find((p) => p.message?.type === 'probe:error' && p.frame === 'f-err')
+  assert.ok(errMsg, 'Early validation throw must send probe:error back to frame')
+
+  await assert.rejects(
+    () =>
+      plugin.exports.startProbe({
+        channel: 'agent',
+        hostId: 'local',
+        agentId: 'antigravity',
+        agentName: 'Antigravity',
+        model: 'gemini-4-neon',
+      }),
+    /HTTP 503/,
+  )
+  for (const prog of plugin.programs) {
+    assert.equal(prog.running, false, 'Orphaned headless process must be killed when libPromise rejects')
+  }
+})

@@ -71,25 +71,31 @@ function decodeBase64(input) {
  * @param {Uint8Array} bytes
  * @returns {string}
  */
+const B64_CODES = new Uint8Array(64)
+for (let i = 0; i < 64; i++) B64_CODES[i] = B64_ALPHA.charCodeAt(i)
+
 function encodeBase64(bytes) {
   const parts = []
   const n = bytes.length
-  const chunkLimit = 12288 // multiple of 3 for small intermediate strings
-  for (let start = 0; start < n; start += chunkLimit) {
-    const end = Math.min(n, start + chunkLimit)
-    let str = ''
-    for (let i = start; i < end; i += 3) {
-      const a = bytes[i]
-      const b = i + 1 < end ? bytes[i + 1] : 0
-      const c = i + 2 < end ? bytes[i + 2] : 0
-      const triple = (a << 16) | (b << 8) | c
-      str += B64_ALPHA[(triple >> 18) & 63]
-      str += B64_ALPHA[(triple >> 12) & 63]
-      str += i + 1 < end ? B64_ALPHA[(triple >> 6) & 63] : '='
-      str += i + 2 < end ? B64_ALPHA[triple & 63] : '='
+  /** @type {number[]} */
+  let codes = []
+  for (let i = 0; i < n; i += 3) {
+    const a = bytes[i]
+    const b = i + 1 < n ? bytes[i + 1] : 0
+    const c = i + 2 < n ? bytes[i + 2] : 0
+    const triple = (a << 16) | (b << 8) | c
+    codes.push(
+      B64_CODES[(triple >> 18) & 63],
+      B64_CODES[(triple >> 12) & 63],
+      i + 1 < n ? B64_CODES[(triple >> 6) & 63] : 61,
+      i + 2 < n ? B64_CODES[triple & 63] : 61,
+    )
+    if (codes.length >= 2048) {
+      parts.push(String.fromCharCode.apply(null, codes))
+      codes = []
     }
-    parts.push(str)
   }
+  if (codes.length) parts.push(String.fromCharCode.apply(null, codes))
   return parts.join('')
 }
 
@@ -125,8 +131,8 @@ function decodeUtf8(bytes) {
     } else {
       codes.push(0xfffd)
     }
-    if (codes.length >= 8192) {
-      parts.push(String.fromCharCode(...codes))
+    if (codes.length >= 2048) {
+      parts.push(String.fromCharCode.apply(null, codes))
       codes = []
     }
   }
@@ -147,6 +153,154 @@ function concatBytes(chunks) {
   for (const c of chunks) {
     out.set(c, offset)
     offset += c.length
+  }
+  return out
+}
+
+const IS_LITTLE_ENDIAN = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1
+const ASYNC_B64_DECODE_CHARS = 65536
+const ASYNC_B64_ENCODE_BYTES = 49152 // multiple of 3 (48 KB)
+const ASYNC_UTF8_BYTES = 65536
+const ASYNC_CONCAT_BYTES = 1024 * 1024
+const ASYNC_DETECTOR_FLOAT_CHUNK = 65536 // 256 KB per synchronous slice
+
+/**
+ * Yield execution back to the Kettu host so QuickJS WASM's per-turn 2000ms execution
+ * watchdog resets between chunks on slower / ARM64 devices.
+ */
+async function yieldToHost() {
+  try {
+    await kettu.call('api.version')
+  } catch {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+}
+
+/**
+ * Chunked async Base64 decoder that yields to the host periodically for large payloads.
+ * @param {string} input
+ * @param {() => Promise<void>} [yieldFn]
+ * @returns {Promise<Uint8Array>}
+ */
+async function decodeBase64Async(input, yieldFn = yieldToHost) {
+  let len = input.length
+  while (len > 0 && input.charCodeAt(len - 1) <= 32) len--
+  if (len === 0) return new Uint8Array(0)
+  if (len <= ASYNC_B64_DECODE_CHARS) return decodeBase64(input)
+  let pad = 0
+  if (input.charCodeAt(len - 1) === 61) pad++
+  if (len > 1 && input.charCodeAt(len - 2) === 61) pad++
+  const out = new Uint8Array(((len * 3) >> 2) - pad)
+  let o = 0
+  let buf = 0
+  let bits = 0
+  let nextYield = ASYNC_B64_DECODE_CHARS
+  for (let i = 0; i < len; i++) {
+    const code = input.charCodeAt(i)
+    if (code === 61) break
+    if (code >= 128) continue
+    const val = B64_LUT[code]
+    if (val < 0) continue
+    buf = (buf << 6) | val
+    bits += 6
+    if (bits >= 8) {
+      bits -= 8
+      out[o++] = (buf >> bits) & 0xff
+    }
+    if (i >= nextYield) {
+      nextYield += ASYNC_B64_DECODE_CHARS
+      await yieldFn()
+    }
+  }
+  return o === out.length ? out : out.subarray(0, o)
+}
+
+/**
+ * Chunked async Base64 encoder that yields to the host periodically for large buffers.
+ * @param {Uint8Array} bytes
+ * @param {() => Promise<void>} [yieldFn]
+ * @returns {Promise<string>}
+ */
+async function encodeBase64Async(bytes, yieldFn = yieldToHost) {
+  const n = bytes.length
+  if (n <= ASYNC_B64_ENCODE_BYTES) return encodeBase64(bytes)
+  const parts = []
+  for (let start = 0; start < n; start += ASYNC_B64_ENCODE_BYTES) {
+    const end = Math.min(n, start + ASYNC_B64_ENCODE_BYTES)
+    parts.push(encodeBase64(bytes.subarray(start, end)))
+    if (end < n) await yieldFn()
+  }
+  return parts.join('')
+}
+
+/**
+ * Chunked async UTF-8 decoder that yields periodically for large JSON assets.
+ * @param {Uint8Array} bytes
+ * @param {() => Promise<void>} [yieldFn]
+ * @returns {Promise<string>}
+ */
+async function decodeUtf8Async(bytes, yieldFn = yieldToHost) {
+  const n = bytes.length
+  if (n <= ASYNC_UTF8_BYTES) return decodeUtf8(bytes)
+  const parts = []
+  /** @type {number[]} */
+  let codes = []
+  let i = 0
+  let nextYield = ASYNC_UTF8_BYTES
+  while (i < n) {
+    const b0 = bytes[i++]
+    if (b0 < 0x80) {
+      codes.push(b0)
+    } else if ((b0 & 0xe0) === 0xc0 && i < n) {
+      const b1 = bytes[i++]
+      codes.push(((b0 & 0x1f) << 6) | (b1 & 0x3f))
+    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < n) {
+      const b1 = bytes[i++]
+      const b2 = bytes[i++]
+      codes.push(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f))
+    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < n) {
+      const b1 = bytes[i++]
+      const b2 = bytes[i++]
+      const b3 = bytes[i++]
+      const cp =
+        (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000
+      codes.push(0xd800 | (cp >> 10), 0xdc00 | (cp & 0x3ff))
+    } else {
+      codes.push(0xfffd)
+    }
+    if (codes.length >= 2048) {
+      parts.push(String.fromCharCode.apply(null, codes))
+      codes = []
+    }
+    if (i >= nextYield) {
+      nextYield += ASYNC_UTF8_BYTES
+      await yieldFn()
+    }
+  }
+  if (codes.length) parts.push(String.fromCharCode(...codes))
+  return parts.join('')
+}
+
+/**
+ * Chunked async byte concatenation that yields after copying each ~1 MB.
+ * @param {Uint8Array[]} chunks
+ * @param {() => Promise<void>} [yieldFn]
+ * @returns {Promise<Uint8Array>}
+ */
+async function concatBytesAsync(chunks, yieldFn = yieldToHost) {
+  let total = 0
+  for (const c of chunks) total += c.length
+  const out = new Uint8Array(total)
+  let offset = 0
+  let sinceYield = 0
+  for (const c of chunks) {
+    out.set(c, offset)
+    offset += c.length
+    sinceYield += c.length
+    if (sinceYield >= ASYNC_CONCAT_BYTES && offset < total) {
+      sinceYield = 0
+      await yieldFn()
+    }
   }
   return out
 }
@@ -763,6 +917,61 @@ function baseRanking(sequences, ranker) {
 }
 
 /**
+ * Chunked async version of baseRanking() that yields between stages and every 12 models in knnPart
+ * so cold refNormCache initialization never hits QuickJS WASM's 2000ms single-turn watchdog.
+ * @param {number[][]} sequences
+ * @param {any} ranker
+ * @param {() => Promise<void>} [yieldFn]
+ */
+async function baseRankingAsync(sequences, ranker, yieldFn = yieldToHost) {
+  const pairs = sequences.map(frequencyPair)
+  const fullVecs = pairs.map((pair) => combineFreqPair(pair, ranker.full_params))
+
+  const ldaPart = zScore(
+    columnMeans(
+      sequences.map((seq) => {
+        const headVec = combineFreqPair(frequencyPair(seq.slice(0, 128)), ranker.head_params)
+        return zScore(
+          ranker.lda_weights.map(
+            (/** @type {ArrayLike<number>} */ w, /** @type {number} */ idx) =>
+              dot(w, headVec) + ranker.lda_bias[idx],
+          ),
+        )
+      }),
+    ),
+  )
+  await yieldFn()
+
+  const refs = ranker.references
+  const rawKnn = new Array(refs.length)
+  for (let i = 0; i < refs.length; i++) {
+    rawKnn[i] = median(fullVecs.map((vec) => -knnDistance7(vec, refs[i])))
+    if ((i + 1) % 12 === 0 && i + 1 < refs.length) {
+      await yieldFn()
+    }
+  }
+  const knnPart = zScore(rawKnn)
+  await yieldFn()
+
+  const bankPart = zScore(columnMeans(pairs.map((pair) => bankScore(pair, ranker.bank))))
+  const freqCombined = zScore(
+    ldaPart.map((v, idx) => 0.5 * v + 0.25 * knnPart[idx] + 0.25 * bankPart[idx]),
+  )
+  await yieldFn()
+
+  const posCombined = zScore(
+    columnMeans(sequences.map((seq) => zScore(positionalScores(seq, ranker.positional)))),
+  )
+  const blended = freqCombined.map(
+    (v, idx) => ranker.blend.frequency * v + ranker.blend.positional * posCombined[idx],
+  )
+  if (!blended.every(Number.isFinite)) {
+    throw new Error('The ranking produced a non-finite score.')
+  }
+  return blended
+}
+
+/**
  * Calibrate baseRanking scores into closed-set probabilities via `calibration.tau`.
  * Matches `calibrateRanking` when running without WASM shortlist rerank.
  * @param {number[]} scores
@@ -855,27 +1064,10 @@ function sequenceShape(sequences) {
 }
 
 /**
- * Decode aimodeltester.com's byte-transposed shared_detector.bin.
- * Skips the WASM-only `rerank` float prefix to cut memory by ~40% and keeps all
- * ranker vectors as zero-copy Float32Array subarrays.
+ * Parse shared_detector.bin header and compute the minimal float offset needed outside `rerank`.
  * @param {Uint8Array} bytes
- * @returns {{ detector: any; compactHeader: string; rankerFloatBytes: Uint8Array; floatOffset: number }}
  */
-function decodeDetectorBinary(bytes) {
-  if (bytes.length < 16) throw new Error('Invalid detector binary: too short.')
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const headerLen = view.getUint32(0, true)
-  const dataOffset = Math.ceil((4 + headerLen) / 4) * 4
-  if (dataOffset > bytes.length || (bytes.length - dataOffset) % 4 !== 0) {
-    throw new Error('Invalid detector binary: corrupted header length.')
-  }
-  const totalFloats = (bytes.length - dataOffset) / 4
-  const headerText = decodeUtf8(bytes.subarray(4, 4 + headerLen))
-  const rawMeta = JSON.parse(headerText)
-  delete rawMeta.rerank
-  const compactHeader = JSON.stringify(rawMeta)
-
-  // Find lowest $f32 offset needed outside `rerank` (response_counts + ranker)
+function scanMinFloatOffset(rawMeta, totalFloats) {
   let minNeeded = totalFloats
   /** @param {any} node */
   function scanMin(node) {
@@ -892,7 +1084,48 @@ function decodeDetectorBinary(bytes) {
   }
   scanMin(rawMeta)
   if (minNeeded >= totalFloats) minNeeded = 0
+  return minNeeded
+}
 
+function parseDetectorHeader(bytes) {
+  if (bytes.length < 16) throw new Error('Invalid detector binary: too short.')
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const headerLen = view.getUint32(0, true)
+  const dataOffset = Math.ceil((4 + headerLen) / 4) * 4
+  if (dataOffset > bytes.length || (bytes.length - dataOffset) % 4 !== 0) {
+    throw new Error('Invalid detector binary: corrupted header length.')
+  }
+  const totalFloats = (bytes.length - dataOffset) / 4
+  const headerText = decodeUtf8(bytes.subarray(4, 4 + headerLen))
+  const rawMeta = JSON.parse(headerText)
+  delete rawMeta.rerank
+  const compactHeader = JSON.stringify(rawMeta)
+  const minNeeded = scanMinFloatOffset(rawMeta, totalFloats)
+  return { dataOffset, totalFloats, minNeeded, compactHeader, rawMeta }
+}
+
+async function parseDetectorHeaderAsync(bytes, yieldFn = yieldToHost) {
+  if (bytes.length < 16) throw new Error('Invalid detector binary: too short.')
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const headerLen = view.getUint32(0, true)
+  const dataOffset = Math.ceil((4 + headerLen) / 4) * 4
+  if (dataOffset > bytes.length || (bytes.length - dataOffset) % 4 !== 0) {
+    throw new Error('Invalid detector binary: corrupted header length.')
+  }
+  const totalFloats = (bytes.length - dataOffset) / 4
+  const headerText = await decodeUtf8Async(bytes.subarray(4, 4 + headerLen), yieldFn)
+  await yieldFn()
+  const rawMeta = JSON.parse(headerText)
+  delete rawMeta.rerank
+  await yieldFn()
+  const minNeeded = scanMinFloatOffset(rawMeta, totalFloats)
+  const compactHeader = JSON.stringify(rawMeta)
+  await yieldFn()
+  return { dataOffset, totalFloats, minNeeded, compactHeader, rawMeta }
+}
+
+function decodeDetectorBinary(bytes) {
+  const { dataOffset, totalFloats, minNeeded, compactHeader } = parseDetectorHeader(bytes)
   const keptFloats = totalFloats - minNeeded
   const rankerFloatBytes = new Uint8Array(keptFloats * 4)
   const p0 = dataOffset + minNeeded
@@ -912,23 +1145,52 @@ function decodeDetectorBinary(bytes) {
 }
 
 /**
- * Hydrate detector object from cached compact header JSON + little-endian Float32 bytes.
+ * Chunked async version of decodeDetectorBinary(). Yields to the Kettu host every
+ * 65,536 floats (256 KB) so QuickJS WASM never hits the 2000ms single-turn watchdog
+ * on slower or ARM64 devices.
+ * @param {Uint8Array} bytes
+ * @param {{ onProgress?: (done: number, total: number) => void; yieldFn?: () => Promise<void>; chunkFloats?: number }} [opts]
+ */
+async function decodeDetectorBinaryAsync(bytes, opts = {}) {
+  const yieldFn = opts.yieldFn ?? yieldToHost
+  const chunkFloats = Math.max(1024, Number(opts.chunkFloats ?? ASYNC_DETECTOR_FLOAT_CHUNK))
+  const { dataOffset, totalFloats, minNeeded, compactHeader, rawMeta } = await parseDetectorHeaderAsync(bytes, yieldFn)
+
+  const keptFloats = totalFloats - minNeeded
+  const rankerFloatBytes = new Uint8Array(keptFloats * 4)
+  const p0 = dataOffset + minNeeded
+  const p1 = dataOffset + totalFloats + minNeeded
+  const p2 = dataOffset + totalFloats * 2 + minNeeded
+  const p3 = dataOffset + totalFloats * 3 + minNeeded
+
+  for (let start = 0; start < keptFloats; start += chunkFloats) {
+    const end = Math.min(keptFloats, start + chunkFloats)
+    for (let i = start; i < end; i++) {
+      const dst = i * 4
+      rankerFloatBytes[dst] = bytes[p0 + i]
+      rankerFloatBytes[dst + 1] = bytes[p1 + i]
+      rankerFloatBytes[dst + 2] = bytes[p2 + i]
+      rankerFloatBytes[dst + 3] = bytes[p3 + i]
+    }
+    if (opts.onProgress) opts.onProgress(end, keptFloats)
+    if (end < keptFloats) await yieldFn()
+  }
+
+  const detector = await hydrateDetectorFromCompactAsync(rawMeta, rankerFloatBytes, minNeeded, {
+    yieldFn,
+    chunkFloats,
+  })
+  return { detector, compactHeader, rankerFloatBytes, floatOffset: minNeeded }
+}
+
+/**
+ * Hydrate detector JSON metadata by binding $f32 references to Float32Array subarrays.
  * @param {string} headerText
- * @param {Uint8Array} rankerFloatBytes
+ * @param {Float32Array} floats
  * @param {number} floatOffset
  */
-function hydrateDetectorFromCompact(headerText, rankerFloatBytes, floatOffset) {
-  const floatCount = rankerFloatBytes.byteLength / 4
-  const dv = new DataView(
-    rankerFloatBytes.buffer,
-    rankerFloatBytes.byteOffset,
-    rankerFloatBytes.byteLength,
-  )
-  const floats = new Float32Array(floatCount)
-  for (let i = 0; i < floatCount; i++) {
-    floats[i] = dv.getFloat32(i * 4, true)
-  }
-  const parsed = JSON.parse(headerText)
+function bindDetectorFloatSlices(headerOrObj, floats, floatOffset) {
+  const parsed = typeof headerOrObj === 'string' ? JSON.parse(headerOrObj) : headerOrObj
   delete parsed.rerank
 
   /** @param {any} node @returns {any} */
@@ -956,6 +1218,61 @@ function hydrateDetectorFromCompact(headerText, rankerFloatBytes, floatOffset) {
     throw new Error(`Unsupported detector schema: ${String(detector.schema)}`)
   }
   return detector
+}
+
+function hydrateDetectorFromCompact(headerText, rankerFloatBytes, floatOffset) {
+  const floatCount = rankerFloatBytes.byteLength / 4
+  /** @type {Float32Array} */
+  let floats
+  if (IS_LITTLE_ENDIAN && rankerFloatBytes.byteOffset % 4 === 0) {
+    // O(1) zero-copy Float32Array view on little-endian platforms (x86_64, ARM64, QuickJS WASM)
+    floats = new Float32Array(rankerFloatBytes.buffer, rankerFloatBytes.byteOffset, floatCount)
+  } else {
+    const dv = new DataView(
+      rankerFloatBytes.buffer,
+      rankerFloatBytes.byteOffset,
+      rankerFloatBytes.byteLength,
+    )
+    floats = new Float32Array(floatCount)
+    for (let i = 0; i < floatCount; i++) {
+      floats[i] = dv.getFloat32(i * 4, true)
+    }
+  }
+  return bindDetectorFloatSlices(headerText, floats, floatOffset)
+}
+
+/**
+ * Chunked async version of hydrateDetectorFromCompact(). Uses O(1) zero-copy Float32Array
+ * view on little-endian aligned buffers, and yields per chunk on big-endian/unaligned buffers.
+ * @param {string} headerText
+ * @param {Uint8Array} rankerFloatBytes
+ * @param {number} floatOffset
+ * @param {{ yieldFn?: () => Promise<void>; chunkFloats?: number }} [opts]
+ */
+async function hydrateDetectorFromCompactAsync(headerText, rankerFloatBytes, floatOffset, opts = {}) {
+  const floatCount = rankerFloatBytes.byteLength / 4
+  /** @type {Float32Array} */
+  let floats
+  if (IS_LITTLE_ENDIAN && rankerFloatBytes.byteOffset % 4 === 0) {
+    floats = new Float32Array(rankerFloatBytes.buffer, rankerFloatBytes.byteOffset, floatCount)
+  } else {
+    const yieldFn = opts.yieldFn ?? yieldToHost
+    const chunkFloats = Math.max(1024, Number(opts.chunkFloats ?? ASYNC_DETECTOR_FLOAT_CHUNK))
+    const dv = new DataView(
+      rankerFloatBytes.buffer,
+      rankerFloatBytes.byteOffset,
+      rankerFloatBytes.byteLength,
+    )
+    floats = new Float32Array(floatCount)
+    for (let start = 0; start < floatCount; start += chunkFloats) {
+      const end = Math.min(floatCount, start + chunkFloats)
+      for (let i = start; i < end; i++) {
+        floats[i] = dv.getFloat32(i * 4, true)
+      }
+      if (end < floatCount) await yieldFn()
+    }
+  }
+  return bindDetectorFloatSlices(headerText, floats, floatOffset)
 }
 
 /**
@@ -1103,6 +1420,134 @@ function analyzeOutputs(samples, detector, modelsMap = {}, opts = { allowPartial
   }
 
   const scores = baseRanking(cappedAll, detector.ranker)
+  const probs = calibrateBaseRanking(scores, detector)
+  const candidates = buildCandidates(scores, probs)
+  return {
+    ...base,
+    decision: probs ? 'calibrated' : 'uncalibrated',
+    prediction: candidates[0]?.model ?? '',
+    prediction_label: candidates[0]?.label ?? '',
+    probability: candidates[0]?.probability ?? null,
+    probability_status: probs ? 'reference_calibrated' : 'unavailable',
+    candidates,
+    scored_sequences: cappedAll,
+  }
+}
+
+/**
+ * Async version of analyzeOutputs() that uses baseRankingAsync() to yield periodically
+ * during large reference-bank scoring on slower/ARM64 QuickJS engines.
+ * @param {Array<{ text: string; expected_count: number }>} samples
+ * @param {any} detector
+ * @param {Record<string, any>} [modelsMap]
+ * @param {{ allowPartial?: boolean }} [opts]
+ * @param {() => Promise<void>} [yieldFn]
+ */
+async function analyzeOutputsAsync(samples, detector, modelsMap = {}, opts = { allowPartial: true }, yieldFn = yieldToHost) {
+  const parsedList = samples.map((s) => extractNumbers(s.text))
+  const diagnostics = samples.map((sample, idx) => {
+    const minimum = Math.max(80, Math.ceil((sample.expected_count || 0) * 0.55))
+    const rawNums = Array.from(String(sample.text ?? '').matchAll(/-?\d+/g), (m) => Number(m[0]))
+    const outOfRange = rawNums.filter((n) => n < 1 || n > 355).length
+    return {
+      index: idx,
+      expected_count: sample.expected_count,
+      parsed_numbers: parsedList[idx].length,
+      minimum_numbers: minimum,
+      accepted: parsedList[idx].length >= minimum,
+      raw_out_of_range_count: outOfRange,
+    }
+  })
+
+  const usedCount = diagnostics.filter((d) => d.accepted).length
+  const cappedAll = parsedList.map((nums, idx) => capNumbers(nums, samples[idx].expected_count))
+  const acceptedSeqs = cappedAll.filter((_, idx) => diagnostics[idx].accepted)
+  const seqShape = usedCount > 0 ? sequenceShape(acceptedSeqs) : null
+
+  /** @param {number[]} scores @param {number[] | null} probs */
+  const buildCandidates = (scores, probs) => {
+    const order = detector.model_ids
+      .map((/** @type {string} */ _, /** @type {number} */ idx) => idx)
+      .sort((/** @type {number} */ a, /** @type {number} */ b) => scores[b] - scores[a])
+    return order.map((/** @type {number} */ idx) => {
+      const id = detector.model_ids[idx]
+      const info = modelsMap[id]
+      const fb = fallbackModelMeta(id)
+      return {
+        model: id,
+        display_name: info?.name ?? fb.display_name,
+        label: info?.label ?? info?.name ?? fb.label,
+        family: info?.family ?? fb.family_name,
+        score: scores[idx],
+        probability: probs ? probs[idx] : null,
+      }
+    })
+  }
+
+  const base = {
+    used_outputs: usedCount,
+    diagnostics,
+    sequence: seqShape,
+    method: 'shared-detector-v2-base',
+    detector_built_at: detector.bank_built_at ?? null,
+    base_sha256: detector.base_sha256 ?? null,
+  }
+
+  if (usedCount === 0) {
+    return {
+      ...base,
+      decision: 'unscorable',
+      prediction: '',
+      prediction_label: '',
+      probability: null,
+      probability_status: 'unavailable',
+      candidates: [],
+      scored_sequences: [],
+    }
+  }
+
+  if (seqShape && !seqShape.model_like) {
+    return {
+      ...base,
+      decision: 'not_model',
+      prediction: '',
+      prediction_label: '',
+      probability: null,
+      probability_status: 'unavailable',
+      candidates: [],
+      scored_sequences: acceptedSeqs,
+    }
+  }
+
+  if (opts.allowPartial && usedCount > 0 && usedCount < 3) {
+    const scores = await baseRankingAsync(acceptedSeqs, detector.ranker, yieldFn)
+    const candidates = buildCandidates(scores, null)
+    return {
+      ...base,
+      decision: 'partial',
+      prediction: candidates[0]?.model ?? '',
+      prediction_label: candidates[0]?.label ?? '',
+      probability: null,
+      probability_status: 'partial',
+      candidates,
+      scored_sequences: acceptedSeqs,
+    }
+  }
+
+  if (samples.length !== 3 || usedCount !== 3) {
+    return {
+      ...base,
+      decision: 'unscorable',
+      prediction: '',
+      prediction_label: '',
+      probability: null,
+      probability_status: 'unavailable',
+      candidates: [],
+      scored_sequences: acceptedSeqs,
+    }
+  }
+
+  const scores = await baseRankingAsync(cappedAll, detector.ranker, yieldFn)
   const probs = calibrateBaseRanking(scores, detector)
   const candidates = buildCandidates(scores, probs)
   return {
@@ -1529,7 +1974,7 @@ async function probeProfileDirExists(dirPath, envInfo) {
     if (envInfo.platform === 'win32') {
       const r = await kettu.call('process.run', {
         command: 'cmd.exe',
-        args: ['/d', '/c', `if exist "${dirPath}" (echo __EXIST__) else (echo __MISSING__)`],
+        args: ['/d', '/c', `if exist "${dirPath.replace(/\\+$/, '')}\\" (echo __EXIST__) else (echo __MISSING__)`],
         timeoutMs: 3000,
       })
       const out = String(r?.stdout ?? '').trim()
@@ -1610,8 +2055,12 @@ async function probeHeadlessCliCapabilities(agentId, envInfo) {
         }
       }
     }
-  } catch {
-    // Keep default availability for known harnesses (and test harness compatibility)
+  } catch (err) {
+    const errMsg = String(err instanceof Error ? err.message : err)
+    if (/enoent|not found|no such file/i.test(errMsg)) {
+      available = false
+      probed = true
+    }
   }
 
   let profileDir = ''
@@ -1851,6 +2300,7 @@ async function runHeadlessCliChannel(runId, channelIdx, agentId, model, effort, 
     activeRun.processIds.add(procId)
     update({ state: 'requesting' })
 
+    let alreadyExited = false
     const resultPromise = new Promise((resolve) => {
       const early = earlyProcessEvents.get(procId)
       earlyProcessEvents.delete(procId)
@@ -1859,11 +2309,13 @@ async function runHeadlessCliChannel(runId, channelIdx, agentId, model, effort, 
         channelIdx,
         stdout: early?.stdout ?? '',
         stderr: early?.stderr ?? '',
+        lastNotify: 0,
         done: false,
         resolve,
       }
       if (early?.exited) {
         entry.done = true
+        alreadyExited = true
         resolve({
           exitCode: early.exited.exitCode,
           signal: early.exited.signal,
@@ -1875,8 +2327,9 @@ async function runHeadlessCliChannel(runId, channelIdx, agentId, model, effort, 
       activeProcesses.set(procId, entry)
     })
 
-    if (cli.stdin !== null) {
-      await kettu.call('process.write', { id: procId, text: cli.stdin, end: true })
+    if (cli.stdin !== null && !alreadyExited) {
+      // Ignore EPIPE / exited-process write errors so resultPromise can inspect the real stderr & exitCode
+      await kettu.call('process.write', { id: procId, text: cli.stdin, end: true }).catch(() => {})
     }
 
     const timeoutPromise = new Promise((resolve) => {
@@ -2046,26 +2499,40 @@ async function loadStoredLibraryMeta() {
  * Try restoring the compact ranker binary from chunked Kettu storage.
  */
 async function tryRestoreDetectorFromStorage() {
-  const headerInfo = /** @type {any} */ (
-    await kettu.call('storage.get', STORAGE_RANKER_HEADER).catch(() => null)
-  )
-  if (
-    !headerInfo ||
-    typeof headerInfo.headerText !== 'string' ||
-    typeof headerInfo.chunkCount !== 'number' ||
-    typeof headerInfo.floatOffset !== 'number'
-  ) {
+  try {
+    const headerInfo = /** @type {any} */ (
+      await kettu.call('storage.get', STORAGE_RANKER_HEADER).catch(() => null)
+    )
+    if (
+      !headerInfo ||
+      typeof headerInfo.headerText !== 'string' ||
+      typeof headerInfo.chunkCount !== 'number' ||
+      !Number.isInteger(headerInfo.chunkCount) ||
+      headerInfo.chunkCount <= 0 ||
+      typeof headerInfo.floatOffset !== 'number'
+    ) {
+      return null
+    }
+    /** @type {Uint8Array[]} */
+    const chunks = []
+    for (let i = 0; i < headerInfo.chunkCount; i++) {
+      const b64 = await kettu.call('storage.get', `${STORAGE_RANKER_PREFIX}${i}`).catch(() => null)
+      if (typeof b64 !== 'string') return null
+      chunks.push(await decodeBase64Async(b64))
+    }
+    const bytes = await concatBytesAsync(chunks)
+    if (bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) {
+      throw new Error(`Corrupted ranker cache byte length: ${bytes.byteLength}`)
+    }
+    if (typeof headerInfo.byteLength === 'number' && bytes.byteLength !== headerInfo.byteLength) {
+      throw new Error(`Ranker cache size mismatch: ${bytes.byteLength} !== ${headerInfo.byteLength}`)
+    }
+    return await hydrateDetectorFromCompactAsync(headerInfo.headerText, bytes, headerInfo.floatOffset)
+  } catch (err) {
+    console.warn('[model-probe] Corrupted detector cache ignored; will re-download:', String(err))
+    await kettu.call('storage.delete', STORAGE_RANKER_HEADER).catch(() => {})
     return null
   }
-  /** @type {Uint8Array[]} */
-  const chunks = []
-  for (let i = 0; i < headerInfo.chunkCount; i++) {
-    const b64 = await kettu.call('storage.get', `${STORAGE_RANKER_PREFIX}${i}`).catch(() => null)
-    if (typeof b64 !== 'string') return null
-    chunks.push(decodeBase64(b64))
-  }
-  const bytes = concatBytes(chunks)
-  return hydrateDetectorFromCompact(headerInfo.headerText, bytes, headerInfo.floatOffset)
 }
 
 /**
@@ -2078,6 +2545,8 @@ async function tryRestoreDetectorFromStorage() {
 async function tryCacheDetectorToStorage(headerText, rankerFloatBytes, floatOffset) {
   const chunkCount = Math.ceil(rankerFloatBytes.length / RANKER_CACHE_CHUNK_BYTES)
   try {
+    // Invalidate header first so an interrupted write never mixes old header with new chunks
+    await kettu.call('storage.delete', STORAGE_RANKER_HEADER).catch(() => {})
     // Clean any stale extra chunks from older versions
     const existingKeys = await kettu.call('storage.keys')
     for (const key of existingKeys) {
@@ -2091,13 +2560,14 @@ async function tryCacheDetectorToStorage(headerText, rankerFloatBytes, floatOffs
     for (let i = 0; i < chunkCount; i++) {
       const start = i * RANKER_CACHE_CHUNK_BYTES
       const end = Math.min(rankerFloatBytes.length, start + RANKER_CACHE_CHUNK_BYTES)
-      const b64 = encodeBase64(rankerFloatBytes.subarray(start, end))
+      const b64 = await encodeBase64Async(rankerFloatBytes.subarray(start, end))
       await kettu.call('storage.set', `${STORAGE_RANKER_PREFIX}${i}`, b64)
     }
     await kettu.call('storage.set', STORAGE_RANKER_HEADER, {
       headerText,
       chunkCount,
       floatOffset,
+      byteLength: rankerFloatBytes.byteLength,
     })
     return true
   } catch (err) {
@@ -2137,7 +2607,7 @@ async function downloadBinary(url, onProgress) {
     for (;;) {
       const part = await kettu.call('network.read', opened.handle, { encoding: 'base64' })
       if (part.data) {
-        const bin = decodeBase64(part.data)
+        const bin = await decodeBase64Async(part.data)
         chunks.push(bin)
         loaded += bin.length
         const now = Date.now()
@@ -2151,7 +2621,7 @@ async function downloadBinary(url, onProgress) {
   } finally {
     await kettu.call('network.close', opened.handle).catch(() => {})
   }
-  return concatBytes(chunks)
+  return concatBytesAsync(chunks)
 }
 
 /**
@@ -2233,9 +2703,12 @@ async function ensureLibraryLoaded(opts = {}) {
   if (!force && loadedDetector && loadedPalette) {
     return { detector: loadedDetector, palette: loadedPalette, meta: libraryMeta, modelsMap: loadedModelsMap }
   }
-  if (libraryLoadPromise && !force) return libraryLoadPromise
+  if (libraryLoadPromise) {
+    if (!force) return libraryLoadPromise
+    await libraryLoadPromise.catch(() => {})
+  }
 
-  libraryLoadPromise = (async () => {
+  const runPromise = (async () => {
     try {
       await loadStoredLibraryMeta()
 
@@ -2258,15 +2731,27 @@ async function ensureLibraryLoaded(opts = {}) {
       const palettePromise =
         !force && loadedPalette
           ? Promise.resolve(loadedPalette)
-          : downloadBinary(PALETTE_URL).then((bytes) => JSON.parse(decodeUtf8(bytes)))
+          : downloadBinary(PALETTE_URL).then(async (bytes) => JSON.parse(await decodeUtf8Async(bytes)))
+      // Prevent unhandledRejection if binBytes download throws before Promise.all awaits palettePromise
+      palettePromise.catch(() => {})
 
-      const binBytes = await downloadBinary(DETECTOR_URL, (loaded, total) => {
+      let binBytes = await downloadBinary(DETECTOR_URL, (loaded, total) => {
         const pct = total > 0 ? Math.min(88, Math.round(10 + (loaded / total) * 78)) : 45
         postToUi({ type: 'library:progress', stage: 'downloading', loaded, total, percent: pct })
       })
 
-      await postToUi({ type: 'library:progress', stage: 'decoding', percent: 92 })
-      const decoded = decodeDetectorBinary(binBytes)
+      await postToUi({ type: 'library:progress', stage: 'decoding', percent: 90 })
+      let lastDecodePct = 90
+      const decoded = await decodeDetectorBinaryAsync(binBytes, {
+        onProgress: (done, total) => {
+          const pct = total > 0 ? Math.min(96, Math.round(90 + (done / total) * 6)) : 93
+          if (pct > lastDecodePct) {
+            lastDecodePct = pct
+            postToUi({ type: 'library:progress', stage: 'decoding', percent: pct })
+          }
+        },
+      })
+      binBytes = null // Release 13.1 MB raw buffer before caching to reduce peak WASM memory
       const [modelsMap, palette] = await Promise.all([modelsPromise, palettePromise])
 
       loadedDetector = decoded.detector
@@ -2298,11 +2783,12 @@ async function ensureLibraryLoaded(opts = {}) {
       await postToUi({ type: 'library:error', error: String(err instanceof Error ? err.message : err) })
       throw err
     } finally {
-      libraryLoadPromise = null
+      if (libraryLoadPromise === runPromise) libraryLoadPromise = null
     }
   })()
 
-  return libraryLoadPromise
+  libraryLoadPromise = runPromise
+  return runPromise
 }
 
 // ============================================================================
@@ -2867,9 +3353,9 @@ function findLatestForSession(history, session) {
       )
       if (sameFamily.length) return pickBest(sameFamily)
 
-      // Tier 3: same normalized model across any local channel (never leaks a different model!)
-      const sameModelAny = localRecords.filter(isSameModel)
-      if (sameModelAny.length) return pickBest(sameModelAny)
+      // Tier 3: same normalized model across other local Agent channels (never leaks Provider verdicts or a different model!)
+      const sameModelAgents = localRecords.filter((h) => h.channel === 'agent' && isSameModel(h))
+      if (sameModelAgents.length) return pickBest(sameModelAgents)
       return null
     }
 
@@ -3193,21 +3679,24 @@ async function refreshSessionStatusbars(history, locale) {
 /**
  * Emit live progress of the active run to the custom UI.
  */
+function stripTraceForUi(record) {
+  if (!record || typeof record !== 'object') return record
+  const { trace: _trace, ...rest } = record
+  return rest
+}
+
 function broadcastRunProgress() {
   if (!activeRun) return
   postToUi({
     type: 'probe:progress',
     runId: activeRun.runId,
     channel: activeRun.channel,
+    concurrency: activeRun.concurrency || 'parallel',
+    hostId: activeRun.hostId,
     targetLabel: activeRun.targetLabel,
+    declaredModel: activeRun.declaredModel,
     startedAt: activeRun.startedAt,
-    channels: activeRun.channels.map((c) => ({
-      index: c.index,
-      state: c.state,
-      numbers: c.numbers,
-      expected: c.expected,
-      error: c.error,
-    })),
+    channels: activeRun.channels,
   })
 }
 
@@ -3439,6 +3928,7 @@ async function waitAndReadRemoteSession(sessionId, hostId, runId, index, expecte
   let latestReply = ''
   let actualModel = null
   let sawCompletion = false
+  let consecutiveFailures = 0
 
   while (Date.now() < deadline) {
     if (!activeRun || activeRun.runId !== runId || activeRun.cancelled) {
@@ -3448,6 +3938,7 @@ async function waitAndReadRemoteSession(sessionId, hostId, runId, index, expecte
       .call('tools.call', 'get_session', { id: sessionId, host: hostId, reply_limit: 16000 })
       .catch(() => null)
     if (res && !res.failed) {
+      consecutiveFailures = 0
       const parsed = parseGetSessionResult(res)
       if (parsed.model) actualModel = parsed.model
       if (parsed.reply) {
@@ -3461,6 +3952,11 @@ async function waitAndReadRemoteSession(sessionId, hostId, runId, index, expecte
       if (!parsed.running) {
         sawCompletion = true
         break
+      }
+    } else {
+      consecutiveFailures++
+      if (consecutiveFailures >= 6) {
+        throw new Error(res?.text || 'Remote host became unreachable while polling session.')
       }
     }
     await new Promise((r) => setTimeout(r, 2500))
@@ -3816,6 +4312,7 @@ async function startProbe(req) {
   activeRun = {
     runId,
     channel,
+    concurrency,
     hostId,
     targetLabel,
     declaredModel,
@@ -3851,9 +4348,15 @@ async function startProbe(req) {
     const headlessCaps = eligibleHeadless
       ? await probeHeadlessCliCapabilities(agentId, await getHostEnvInfo())
       : null
+    if (!activeRun || activeRun.runId !== runId || activeRun.cancelled) {
+      return null
+    }
     const useHeadlessCli = Boolean(eligibleHeadless && headlessCaps?.available)
 
     const runOne = async (/** @type {{ expected_count: number; prompt: string }} */ spec, /** @type {number} */ idx) => {
+      if (!activeRun || activeRun.runId !== runId || activeRun.cancelled) {
+        return { text: '', expected_count: spec.expected_count, error: 'Cancelled' }
+      }
       let out
       if (channel === 'provider') {
         out = await runProviderChannel(runId, idx, providerId, declaredModel, spec)
@@ -3862,6 +4365,10 @@ async function startProbe(req) {
       } else if (useHeadlessCli) {
         out = await runHeadlessCliChannel(runId, idx, agentId, declaredModel, declaredEffort, spec, headlessCaps)
         if (out?.shouldFallback && activeRun && activeRun.runId === runId && !activeRun.cancelled) {
+          cliCapsCache.set(String(agentId ?? '').trim(), {
+            ts: Date.now(),
+            caps: { ...(headlessCaps || {}), available: false },
+          })
           console.warn(
             `[model-probe] headless CLI fallback -> session (agent=${agentId}, model=${declaredModel || 'default'}): ${out.error || 'unavailable'}`,
           )
@@ -3897,7 +4404,8 @@ async function startProbe(req) {
     await postToUi({ type: 'probe:scoring', runId })
 
     const samples = channelResults.map((r) => ({ text: r.text, expected_count: r.expected_count }))
-    const analysis = analyzeOutputs(samples, lib.detector, lib.modelsMap, { allowPartial: true })
+    const analysis = await analyzeOutputsAsync(samples, lib.detector, lib.modelsMap, { allowPartial: true })
+    await yieldToHost()
     const colors =
       analysis.scored_sequences.length > 0 && lib.palette
         ? computeFingerprintColors(analysis.scored_sequences, lib.palette)
@@ -3988,8 +4496,8 @@ async function startProbe(req) {
     activeRun = null
     await postToUi({
       type: 'probe:complete',
-      record,
-      history: nextHistory,
+      record: stripTraceForUi(record),
+      history: nextHistory.map(stripTraceForUi),
     })
     await refreshSessionStatusbars(nextHistory, locale)
     if (toastOnComplete) {
@@ -4004,7 +4512,31 @@ async function startProbe(req) {
     }
     return record
   } catch (err) {
+    const failedRun = activeRun && activeRun.runId === runId ? activeRun : null
     activeRun = null
+    if (failedRun) {
+      failedRun.cancelled = true
+      const orphanHost = failedRun.hostId || 'local'
+      const orphanSessions = Array.from(failedRun.sessionIds || [])
+      const orphanProcs = Array.from(failedRun.processIds || [])
+      for (const [sid, entry] of activeAgentSessions.entries()) {
+        if (entry.runId === runId) {
+          activeAgentSessions.delete(sid)
+          entry.resolve({ cancelled: true })
+        }
+      }
+      for (const [pid, entry] of activeProcesses.entries()) {
+        if (entry.runId === runId) {
+          activeProcesses.delete(pid)
+          entry.done = true
+          entry.resolve({ cancelled: true, exitCode: null, signal: 'SIGTERM', stdout: entry.stdout, stderr: entry.stderr })
+        }
+      }
+      await Promise.all([
+        ...orphanSessions.map((sid) => cleanupScratchSession(sid, orphanHost)),
+        ...orphanProcs.map((pid) => kettu.call('process.kill', { id: pid }).catch(() => {})),
+      ])
+    }
     const message = String(err instanceof Error ? err.message : err)
     await postToUi({ type: 'probe:error', runId, error: message })
     const history = await loadHistory()
@@ -4223,7 +4755,9 @@ kettu.on('process.output', ({ id, stream, text }) => {
     return
   }
   entry.stdout += String(text ?? '')
-  if (activeRun && activeRun.runId === entry.runId) {
+  const now = Date.now()
+  if (activeRun && activeRun.runId === entry.runId && now - (entry.lastNotify || 0) >= 150) {
+    entry.lastNotify = now
     activeRun.channels[entry.channelIdx].state = 'streaming'
     activeRun.channels[entry.channelIdx].numbers = extractNumbers(entry.stdout).length
     broadcastRunProgress()
@@ -4287,7 +4821,7 @@ kettu.on('ui.message', async ({ message, frame, params }) => {
       {
         type: 'state:init',
         targets,
-        history,
+        history: history.map(stripTraceForUi),
         libraryMeta: meta,
         libraryModels: getSupportedModelsList(),
         matchRules,
@@ -4296,6 +4830,7 @@ kettu.on('ui.message', async ({ message, frame, params }) => {
           ? {
               runId: activeRun.runId,
               channel: activeRun.channel,
+              concurrency: activeRun.concurrency || 'parallel',
               targetLabel: activeRun.targetLabel,
               startedAt: activeRun.startedAt,
               channels: activeRun.channels.map((c) => ({
@@ -4384,7 +4919,10 @@ kettu.on('ui.message', async ({ message, frame, params }) => {
       model: typeof msg.model === 'string' ? msg.model : undefined,
       effort: typeof msg.effort === 'string' ? msg.effort : undefined,
       expectedModel: typeof msg.expectedModel === 'string' ? msg.expectedModel : undefined,
-    }).catch(() => {})
+    }).catch((err) => {
+      const message = String(err instanceof Error ? err.message : err)
+      postToUi({ type: 'probe:error', runId: 'starting', error: message }, { frame })
+    })
     return
   }
 
@@ -4414,7 +4952,7 @@ kettu.on('ui.message', async ({ message, frame, params }) => {
     const recordId = String(msg.recordId ?? '')
     const history = (await loadHistory()).filter((h) => h.id !== recordId)
     await saveHistory(history)
-    await postToUi({ type: 'history:updated', history })
+    await postToUi({ type: 'history:updated', history: history.map(stripTraceForUi) })
     const locale = await kettu.call('app.locale').catch(() => 'en')
     await refreshSessionStatusbars(history, locale)
     return
@@ -4616,15 +5154,23 @@ kettu.on('slot.item', async ({ id, session, locale }) => {
 
 // Export testable pure functions & orchestration helpers for node --test
 exports.decodeBase64 = decodeBase64
+exports.decodeBase64Async = decodeBase64Async
 exports.encodeBase64 = encodeBase64
+exports.encodeBase64Async = encodeBase64Async
 exports.decodeUtf8 = decodeUtf8
+exports.decodeUtf8Async = decodeUtf8Async
+exports.concatBytesAsync = concatBytesAsync
 exports.generateProbePrompts = generateProbePrompts
 exports.extractNumbers = extractNumbers
 exports.capNumbers = capNumbers
 exports.positionalFeatureBlocks = positionalFeatureBlocks
 exports.decodeDetectorBinary = decodeDetectorBinary
+exports.decodeDetectorBinaryAsync = decodeDetectorBinaryAsync
 exports.hydrateDetectorFromCompact = hydrateDetectorFromCompact
+exports.hydrateDetectorFromCompactAsync = hydrateDetectorFromCompactAsync
 exports.analyzeOutputs = analyzeOutputs
+exports.analyzeOutputsAsync = analyzeOutputsAsync
+exports.baseRankingAsync = baseRankingAsync
 exports.computeFingerprintColors = computeFingerprintColors
 exports.parseListTargetsText = parseListTargetsText
 exports.buildHeadlessCliSpec = buildHeadlessCliSpec
